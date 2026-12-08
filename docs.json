@@ -144,7 +144,8 @@
           "docs/auto-updater",
           "docs/lsp-integration",
           "docs/external-dependencies",
-          "docs/telemetry-remote-config-audit"
+          "docs/telemetry-remote-config-audit",
+          "docs/low-glibc-standalone-build"
         ]
       }
     ]
