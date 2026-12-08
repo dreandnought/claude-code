@@ -82,6 +82,43 @@ The limit is remembered per model and applied to the **next** turn, so the same
 overflow does not repeat. With `REACTIVE_COMPACT` enabled in the build, the turn
 also auto-compacts once and retries instead of surfacing the raw API error.
 
+### Channel coverage (2026-12 real-machine)
+
+Both provider channels learn from a real overflow. The **Anthropic path**
+(`services/api/claude.ts` → `getAssistantMessageFromError`) already wired
+`detectContextOverflowError` + `recordObservedContextLimit`; the **OpenAI path**
+(`services/api/openai/index.ts`) now does the same in its catch block via
+`learnContextOverflowFromError`, so an OpenAI-compatible endpoint that returns
+`400 maximum context length is 262144` no longer re-eats the same 400 on every
+subsequent turn.
+
+Verified 2026-12-08 against a vLLM `qwen3827` endpoint (real window 262144)
+through both channels:
+
+| Scenario | Result |
+|---|---|
+| anthropic `/v1/messages`, `modelContextWindows=300000` | raw 400 → observed=262144 → auto-compact boundary persisted → next turn answered |
+| openai `/v1/chat/completions`, same config | raw 400 → `learned limit 262144` → boundary persisted → next turn recalled doc facts verbatim |
+
+### Compaction after a starved turn
+
+A turn can be refused **before dispatch** when the estimate exceeds the window
+(`budget_starved`) or when the predictive pre-compact fires. Both paths used to
+swap `messagesForQuery` internally without emitting the compact boundary, so the
+boundary/summary never reached the transcript or the caller's in-memory history.
+Every later turn then re-estimated the full pre-compact context and starved
+forever — a deadlock that only shows up on real endpoints small enough to clamp
+the window. Both paths now `yield` the post-compact messages exactly like the
+pre-send autocompact and the reactive 413 path.
+
+### Summary purity
+
+Some endpoints put reasoning in `content` ahead of the real summary
+(`Thinking Process: … </think> …`). `formatCompactSummary` strips that dump only
+when it sits at the head of the summary and only up to an explicit `</think>`
+or the first structural marker (`<analysis>`, `<summary>`, `Summary:`);
+ordinary summaries are untouched.
+
 ## Worked numbers (131072 model)
 
 | Quantity | Value |
@@ -91,6 +128,11 @@ also auto-compacts once and retries instead of surfacing the raw API error.
 | warning / error | 78072 |
 | blocking limit | 108072 |
 | predictive compact | 111072 − 35000 = 76072 |
+
+For a 262144-window model the same formulas give effective window 242144
+(buffer 20000), auto-compact threshold 229144 (buffer 13000), and — since
+effective window ≥ 200000 — a **60k** single-turn growth estimate, so the
+predictive pre-compact point is 242144 − maxOutput − 60000.
 
 ## Single-file binaries
 

@@ -105,6 +105,8 @@ export function ContextVisualization({ data }: Props): React.ReactNode {
     totalTokens,
     rawMaxTokens,
     percentage,
+    windowSource,
+    outputBudgetTokens,
     gridRows,
     model,
     memoryFiles,
@@ -117,6 +119,7 @@ export function ContextVisualization({ data }: Props): React.ReactNode {
     messageBreakdown,
     cacheHitRate,
     cacheThreshold,
+    autoCompactThreshold,
   } = data;
 
   // Filter out categories with 0 tokens for the legend, and exclude Free space, Autocompact buffer, and deferred
@@ -167,6 +170,18 @@ export function ContextVisualization({ data }: Props): React.ReactNode {
           <Text dimColor>
             {model} · {formatTokens(totalTokens)}/{formatTokens(rawMaxTokens)} tokens ({percentage}%)
           </Text>
+          {/* G9 (2026-12-08): effective-window provenance, auto-compact
+              threshold, and this turn's output budget — the three numbers
+              that decide when a request compacts or gets refused. */}
+          <Text dimColor>
+            Effective window: {formatTokens(rawMaxTokens)} (source: {windowSource ?? 'unknown'})
+          </Text>
+          {autoCompactThreshold !== undefined && (
+            <Text dimColor>Auto-compact at: {formatTokens(autoCompactThreshold)} tokens</Text>
+          )}
+          {outputBudgetTokens !== undefined && (
+            <Text dimColor>Output budget this turn: {formatTokens(outputBudgetTokens)} tokens</Text>
+          )}
           <CollapseStatus />
           {cacheHitRate !== undefined && cacheThreshold !== undefined && (
             <Text color={cacheHitRate < cacheThreshold ? 'warning' : undefined}>

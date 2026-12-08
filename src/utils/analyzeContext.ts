@@ -49,7 +49,13 @@ import type {
 } from '../types/message.js'
 import { toolToAPISchema } from './api.js'
 import { filterInjectedMemoryFiles, getMemoryFiles } from './claudemd.js'
-import { getContextWindowForModel } from './context.js'
+import {
+  clampMaxOutputTokensToWindow,
+  getContextWindowForModel,
+  getContextWindowSource,
+  getModelMaxOutputTokens,
+  type ContextWindowSource,
+} from './context.js'
 import { getCwd } from './cwd.js'
 import { logForDebugging } from './debug.js'
 import { isEnvTruthy } from './envUtils.js'
@@ -194,6 +200,10 @@ export interface ContextData {
   readonly maxTokens: number
   readonly rawMaxTokens: number
   readonly percentage: number
+  /** G9 (2026-12-08): where the effective window came from. */
+  readonly windowSource?: ContextWindowSource
+  /** G9: output tokens this turn can actually use after the window clamp. */
+  readonly outputBudgetTokens?: number
   readonly gridRows: GridSquare[][]
   readonly model: string
   readonly memoryFiles: MemoryFile[]
@@ -1369,6 +1379,14 @@ export async function analyzeContextUsage(
     maxTokens: contextWindow,
     rawMaxTokens: contextWindow,
     percentage: Math.round((finalTotalTokens / contextWindow) * 100),
+    // G9 (2026-12-08): effective window provenance + this turn's output
+    // budget after the window clamp. Panel consumers render both.
+    windowSource: getContextWindowSource(runtimeModel, getSdkBetas()),
+    outputBudgetTokens: clampMaxOutputTokensToWindow(
+      runtimeModel,
+      getModelMaxOutputTokens(runtimeModel).default,
+      finalTotalTokens,
+    ),
     gridRows,
     model: runtimeModel,
     memoryFiles: memoryFileDetails,

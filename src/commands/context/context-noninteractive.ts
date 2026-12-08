@@ -94,6 +94,9 @@ function formatContextAsMarkdownTable(data: ContextData): string {
     rawMaxTokens,
     percentage,
     model,
+    windowSource,
+    outputBudgetTokens,
+    autoCompactThreshold,
     memoryFiles,
     mcpTools,
     agents,
@@ -106,6 +109,14 @@ function formatContextAsMarkdownTable(data: ContextData): string {
   let output = `## Context Usage\n\n`
   output += `**Model:** ${model}  \n`
   output += `**Tokens:** ${formatTokens(totalTokens)} / ${formatTokens(rawMaxTokens)} (${percentage}%)\n`
+  // G9 (2026-12-08): the three numbers that decide compaction and refusal.
+  output += `**Effective window:** ${formatTokens(rawMaxTokens)} (source: ${windowSource ?? 'unknown'})\n`
+  if (autoCompactThreshold !== undefined) {
+    output += `**Auto-compact at:** ${formatTokens(autoCompactThreshold)} tokens\n`
+  }
+  if (outputBudgetTokens !== undefined) {
+    output += `**Output budget this turn:** ${formatTokens(outputBudgetTokens)} tokens\n`
+  }
 
   // Context-collapse status. Always show when the runtime gate is on —
   // the user needs to know which strategy is managing their context
