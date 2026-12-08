@@ -65,7 +65,11 @@ import {
   getRequestBudget,
   type RequestBudget,
 } from '../../../utils/context.js'
-import { API_ERROR_MESSAGE_PREFIX } from '../errors.js'
+import {
+  API_ERROR_MESSAGE_PREFIX,
+  detectContextOverflowError,
+} from '../errors.js'
+import { recordObservedContextLimit } from '../../../utils/contextLimitOverride.js'
 import {
   OUTPUT_API_ERROR_BUDGET_STARVED,
   OUTPUT_API_ERROR_MAX_TOKENS,
@@ -661,6 +665,18 @@ export async function* queryModelOpenAI(
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error)
     logForDebugging(`[OpenAI] Error: ${errorMessage}`, { level: 'error' })
+    const overflow = learnContextOverflowFromError(options.model, error)
+    if (overflow) {
+      yield createAssistantAPIErrorMessage({
+        content: `${API_ERROR_MESSAGE_PREFIX}: prompt too long — learned limit ${overflow.limit ?? 'unknown'} for ${options.model}; retrying with a smaller context next turn`,
+        apiError: 'api_error',
+        errorDetails: overflow.detail,
+        error: (error instanceof Error
+          ? error
+          : new Error(String(error))) as unknown as SDKAssistantMessageError,
+      })
+      return
+    }
     yield createAssistantAPIErrorMessage({
       content: `API Error: ${errorMessage}`,
       apiError: 'api_error',
@@ -669,6 +685,29 @@ export async function* queryModelOpenAI(
         : new Error(String(error))) as unknown as SDKAssistantMessageError,
     })
   }
+}
+
+/**
+ * Context-overflow errors (vLLM/Azure/OpenAI-style 400/413) teach us the
+ * endpoint's real window so the NEXT turn budgets correctly instead of
+ * repeatedly eating the same 400. Mirrors the claude.ts branch of
+ * getAssistantMessageFromError; non-overflow errors record nothing.
+ * Exported for smoke coverage of the learning seam.
+ */
+export function learnContextOverflowFromError(
+  model: string,
+  error: unknown,
+): { limit?: number; detail: string } | null {
+  const overflow = detectContextOverflowError(error)
+  if (!overflow) return null
+  if (overflow.limit !== undefined) {
+    recordObservedContextLimit(model, overflow.limit)
+    logForDebugging(
+      `[OpenAI] recorded observed context limit for ${model}: ${overflow.limit}`,
+      { level: 'info' },
+    )
+  }
+  return overflow
 }
 
 /**

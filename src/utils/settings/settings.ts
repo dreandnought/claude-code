@@ -46,7 +46,9 @@ import {
 } from './settingsCache.js'
 import { type SettingsJson, SettingsSchema } from './types.js'
 import {
+  contextWindowSettingWarnings,
   filterInvalidPermissionRules,
+  openaiCompatWindowHint,
   formatZodError,
   type SettingsWithErrors,
   type ValidationError,
@@ -214,7 +216,11 @@ function parseSettingsFileUncached(path: string): {
 
     // Filter invalid permission rules before schema validation so one bad
     // rule doesn't cause the entire settings file to be rejected.
-    const ruleWarnings = filterInvalidPermissionRules(data, path)
+    const ruleWarnings = [
+      ...filterInvalidPermissionRules(data, path),
+      ...contextWindowSettingWarnings(data, path),
+      ...openaiCompatWindowHint(data, path),
+    ]
 
     const result = SettingsSchema().safeParse(data)
 

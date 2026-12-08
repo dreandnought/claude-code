@@ -67,7 +67,16 @@ export const MANUAL_COMPACT_BUFFER_TOKENS = 3_000
 // Conservative estimate for tool result growth per turn.
 // Typical tool results (file reads, grep, bash) average ~5-10K tokens;
 // occasional large reads can spike to 20K+.
-const TOOL_RESULT_GROWTH_ESTIMATE = 15_000
+// Window-aware: on a 260K-class window a single turn can legitimately carry
+// far more tool payload (large reads/grep sweeps) than on a 128K one; a flat
+// 15K underestimates growth and lets the predictive check fire too late
+// (2026-12-07 real-machine run ate a server 400 this way).
+export function getToolResultGrowthEstimate(model: string): number {
+  const effectiveWindow = getEffectiveContextWindowSize(model)
+  if (effectiveWindow >= 400_000) return 90_000
+  if (effectiveWindow >= 200_000) return 60_000
+  return 15_000
+}
 
 /**
  * Context-aware autocompact buffer. Larger context windows need more
@@ -90,7 +99,7 @@ export function estimateMaxTurnGrowth(model: string): number {
     getMaxOutputTokensForModel(model),
     MAX_OUTPUT_TOKENS_FOR_SUMMARY,
   )
-  return maxOutput + TOOL_RESULT_GROWTH_ESTIMATE
+  return maxOutput + getToolResultGrowthEstimate(model)
 }
 
 // Stop trying autocompact after this many consecutive failures.

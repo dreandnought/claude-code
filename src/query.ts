@@ -881,9 +881,18 @@ async function* queryLoop(
           snipTokensFreed,
         )
         if (predictiveResult.compactionResult) {
-          messagesForQuery = buildPostCompactMessages(
+          const predictivePostCompact = buildPostCompactMessages(
             predictiveResult.compactionResult,
           )
+          // Yield like the pre-send autocompact (:735) and reactive paths.
+          // Without this the boundary/summary never reach the transcript or
+          // the caller's history: the in-memory conversation stays at full
+          // pre-compact size and every LATER turn re-estimates it and
+          // starves (2026-12-08 T0.3 real-machine deadlock).
+          for (const msg of predictivePostCompact) {
+            yield msg
+          }
+          messagesForQuery = predictivePostCompact
           snipTokensFreed = 0
           tracking = tracking
             ? {
@@ -1517,6 +1526,17 @@ async function* queryLoop(
             const postCompactMessages = buildPostCompactMessages(
               budgetResult.compactionResult,
             )
+            // Persist + surface the compaction the same way the reactive
+            // 413 path (and the pre-send autocompact at :735) does. Without
+            // yielding, the boundary/summary never reach the transcript or
+            // the caller's in-memory history: every LATER turn re-estimates
+            // the full pre-compact context and starves forever (2026-12-08
+            // real-machine T0.3: observed learning dropped the window 300k →
+            // 262k, then W4/W5 deadlocked at ~113% despite a successful
+            // compaction in W3).
+            for (const msg of postCompactMessages) {
+              yield msg
+            }
             messagesForQuery = postCompactMessages
             snipTokensFreed = 0
             tracking = tracking

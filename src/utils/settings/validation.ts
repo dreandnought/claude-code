@@ -221,6 +221,87 @@ export function validateSettingsFileContent(content: string):
  * This prevents one bad rule from poisoning the entire settings file.
  * Returns warnings for each filtered rule.
  */
+/**
+ * Cross-field sanity warnings for the context-window knobs (G8, 2026-12-08).
+ * Non-fatal: nothing is modified, we only explain relationships the user may
+ * have mis-set. `maxContextTokens` is a local BUDGET cap (it clamps down only,
+ * never raises the effective window); `modelContextWindows` states the ENDPOINT
+ * reality. A cap above every declared window is a no-op; a missing declaration
+ * for a >200K openai-compat endpoint silently falls back to the 200K default.
+ */
+export function contextWindowSettingWarnings(
+  data: unknown,
+  filePath: string,
+): ValidationError[] {
+  if (!data || typeof data !== 'object') return []
+  const obj = data as Record<string, unknown>
+  const warnings: ValidationError[] = []
+  const cap = obj.maxContextTokens
+  const windows = obj.modelContextWindows
+  if (typeof cap === 'number' && Number.isFinite(cap)) {
+    if (windows && typeof windows === 'object') {
+      const entries = Object.values(windows as Record<string, unknown>).filter(
+        (v): v is number => typeof v === 'number' && Number.isFinite(v),
+      )
+      if (entries.length > 0 && cap > Math.max(...entries)) {
+        warnings.push({
+          file: filePath,
+          path: 'maxContextTokens',
+          message:
+            `maxContextTokens (${cap}) is above every declared modelContextWindows value — it has no effect. ` +
+            `maxContextTokens only clamps the usable budget DOWN; the endpoint's real capacity lives in modelContextWindows.`,
+          suggestion: `Remove maxContextTokens or set it below the model's window (${Math.max(...entries)}).`,
+        })
+      }
+    }
+  }
+  if (windows && typeof windows === 'object') {
+    for (const [k, v] of Object.entries(windows as Record<string, unknown>)) {
+      if (typeof v !== 'number' || !Number.isFinite(v)) {
+        warnings.push({
+          file: filePath,
+          path: `modelContextWindows.${k}`,
+          message: `Non-numeric window for "${k}" was ignored; falls back to the 200K default resolution.`,
+          invalidValue: v,
+        })
+      }
+    }
+  }
+  return warnings
+}
+
+/**
+ * OpenAI-compat endpoints with windows larger than the 200K default need an
+ * explicit modelContextWindows entry; without it maxContextTokens cannot
+ * raise anything (it clamps down only). Warn once per settings load when a cap
+ * above the default exists with no per-model declaration.
+ */
+export function openaiCompatWindowHint(
+  data: unknown,
+  filePath: string,
+): ValidationError[] {
+  if (!data || typeof data !== 'object') return []
+  const obj = data as Record<string, unknown>
+  const cap = obj.maxContextTokens
+  const windows = obj.modelContextWindows
+  const hasWindows =
+    windows && typeof windows === 'object' && Object.keys(windows).length > 0
+  if (typeof cap === 'number' && cap > 200_000 && !hasWindows) {
+    return [
+      {
+        file: filePath,
+        path: 'modelContextWindows',
+        message:
+          `maxContextTokens=${cap} exceeds the 200K default window but no modelContextWindows is declared — ` +
+          `the effective window stays 200K and the cap is inert. Third-party large-window endpoints (vLLM/OpenAI-compat) ` +
+          `must declare e.g. "modelContextWindows": {"<model>": 262144}.`,
+        suggestion: 'Add modelContextWindows for the target model.',
+      },
+    ]
+  }
+  return []
+}
+
 export function filterInvalidPermissionRules(
   data: unknown,
   filePath: string,

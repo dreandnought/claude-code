@@ -312,6 +312,31 @@ export function getCompactPrompt(customInstructions?: string): string {
 export function formatCompactSummary(summary: string): string {
   let formattedSummary = summary
 
+  // Some endpoints (vLLM qwen-family with thinking in content) prepend a
+  // reasoning dump ("Thinking Process:" … first </think> or first blank line)
+  // before the actual <analysis>/<summary> output. Strip it, but ONLY when it
+  // appears at the head of the summary and ONLY within the first 2 000 chars,
+  // so normal summaries are never touched.
+  const head = formattedSummary.slice(0, 2_000)
+  const thinkStart = head.match(
+    /^\s*(?:Here'?s?\s.*?\n+)?(?:Thinking|思考)(?:\s+Process)?[:：]?\s*\n?/i,
+  )
+  if (thinkStart) {
+    const rest = formattedSummary.slice(thinkStart[0].length)
+    // find where the reasoning dump ends: an explicit </think>, or the first
+    // line that looks like real summary structure (analysis/summary tag or
+    // "Summary:" header) within the examined head region.
+    const closeTag = rest.indexOf('</think>')
+    if (closeTag >= 0 && closeTag < 4_000) {
+      formattedSummary = rest.slice(closeTag + '</think>'.length)
+    } else {
+      const structural = rest.match(/\n\s*(?:<analysis>|<summary>|Summary:)/)
+      if (structural && (structural.index ?? 0) < 2_000) {
+        formattedSummary = rest.slice(structural.index!)
+      }
+    }
+  }
+
   // Strip analysis section — it's a drafting scratchpad that improves summary
   // quality but has no informational value once the summary is written.
   formattedSummary = formattedSummary.replace(
