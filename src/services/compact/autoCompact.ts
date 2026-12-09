@@ -334,6 +334,15 @@ export async function autoCompactIfNeeded(
   querySource?: QuerySource,
   tracking?: AutoCompactTrackingState,
   snipTokensFreed?: number,
+  options?: {
+    /**
+     * Predictive callers already compared `currentTokens + estimatedGrowth`
+     * against the effective window; re-checking the plain autocompact
+     * threshold here (E − buffer) silently disables the early trigger
+     * (2026-12-09 真机：165k 上下文在 262k 窗口下不压缩).
+     */
+    force?: boolean
+  },
 ): Promise<{
   wasCompacted: boolean
   compactionResult?: CompactionResult
@@ -354,17 +363,19 @@ export async function autoCompactIfNeeded(
   }
 
   const model = toolUseContext.options.mainLoopModel
-  const shouldCompact = await shouldAutoCompact(
-    messages,
-    model,
-    querySource,
-    snipTokensFreed,
-    estimateTokensFromPayload({
-      system: cacheSafeParams?.systemPrompt,
-      messages,
-      tools: toolUseContext.options.tools,
-    }),
-  )
+  const shouldCompact = options?.force
+    ? querySource !== 'compact' && querySource !== 'session_memory'
+    : await shouldAutoCompact(
+        messages,
+        model,
+        querySource,
+        snipTokensFreed,
+        estimateTokensFromPayload({
+          system: cacheSafeParams?.systemPrompt,
+          messages,
+          tools: toolUseContext.options.tools,
+        }),
+      )
 
   if (!shouldCompact) {
     return { wasCompacted: false }

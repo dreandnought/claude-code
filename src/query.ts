@@ -983,6 +983,10 @@ async function* queryLoop(
           querySource,
           tracking,
           snipTokensFreed,
+          // 预测条件已用 E − estimatedGrowth 判定过，这里必须跳过
+          // autoCompactIfNeeded 内部的 E − buffer 二次闸门（2026-12-09 真机：
+          // 165k 上下文在 262k 窗口下因二次闸门从未提前压缩）。
+          { force: true },
         )
         if (predictiveResult.compactionResult) {
           // Yield like the pre-send autocompact and reactive paths. Without
