@@ -37,6 +37,12 @@ export interface GateOptions {
   suffix?: string
   /** 测试注入；默认 globalThis.fetch + Date.now */
   deps?: GateDeps
+  /** 请求已取消时直接短路：不建 timer、不登记指标、不推进 probe 计数。 */
+  signal?: AbortSignal
+  /** 观察上限；到期后安静停止轮询（请求本身由调用方负责）。 */
+  maxWaitMs?: number
+  /** 请求通道；非 openai 通道不启动排队观察。 */
+  channel?: 'openai' | 'anthropic'
 }
 
 export interface QueueHandle {
@@ -67,8 +73,11 @@ const defaultDeps: GateDeps = {
  */
 export function withQueueHints(opts: GateOptions): QueueHandle {
   if (getQueueDisplayMode() === 'off') return NOOP
+  if (opts.channel !== undefined && opts.channel !== 'openai') return NOOP
   if (!isPrivateVllmCapableBaseUrl(opts.baseUrl)) return NOOP
   if (!isForegroundQuerySource(opts.querySource)) return NOOP
+  // 已取消的请求不值得观察：此时不建 timer、不登记在途、不推进 probe 计数。
+  if (opts.signal?.aborted) return NOOP
 
   const deps = opts.deps ?? defaultDeps
   const hints = getVllmQueueHints()
@@ -86,29 +95,59 @@ export function withQueueHints(opts: GateOptions): QueueHandle {
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | null = null
   let lastAhead: number | null = null
+  const startedAt = deps.now()
+  const maxWaitMs = opts.maxWaitMs
+
+  const stop = (): void => {
+    if (stopped) return // 幂等：头/首块/错误多路径都可能触发
+    stopped = true
+    if (timer !== null) clearTimeout(timer)
+    timer = null
+    trackForegroundInFlight(opts.baseUrl, -1)
+    complete(ticket)
+    clearQueueStatus(key)
+  }
 
   const publishTick = async (): Promise<void> => {
     if (stopped) return
+    // 观察上限到期：安静收场，不登记指标、不推进 probe 失败计数。
+    if (maxWaitMs !== undefined && deps.now() - startedAt >= maxWaitMs) {
+      stop()
+      return
+    }
     try {
-      const snap = await getSnapshot(opts.baseUrl, deps)
-      if (snap !== null && !stopped) {
-        const est = estimateQueue({
-          snapshot: snap,
-          diffs: diffsForEndpoint(opts.baseUrl),
-          aheadLocal: aheadLocalFor(ticket),
-          snapshotAgeMs: Math.max(0, deps.now() - snap.fetchedAt),
+      if (opts.signal?.aborted) {
+        stop()
+        return
+      }
+      if (!hints.metricsProbe) {
+        // 明确状态：部署关闭了 metrics，无法给出排队估计，但观察仍是活的。
+        publishQueueStatus({
+          line: 'queue display unavailable (metrics probe off)',
+          key,
+          publishedAt: deps.now(),
         })
-        const rendered = renderQueueLine(est, {
-          uncertaintyHints: hints.uncertaintyHints,
-          suffix: opts.suffix,
-        })
-        if (rendered.show && acceptable(est, lastAhead)) {
-          publishQueueStatus({
-            line: rendered.text,
-            key,
-            publishedAt: deps.now(),
+      } else {
+        const snap = await getSnapshot(opts.baseUrl, deps)
+        if (snap !== null && !stopped) {
+          const est = estimateQueue({
+            snapshot: snap,
+            diffs: diffsForEndpoint(opts.baseUrl),
+            aheadLocal: aheadLocalFor(ticket),
+            snapshotAgeMs: Math.max(0, deps.now() - snap.fetchedAt),
           })
-          lastAhead = est.ahead
+          const rendered = renderQueueLine(est, {
+            uncertaintyHints: hints.uncertaintyHints,
+            suffix: opts.suffix,
+          })
+          if (rendered.show && acceptable(est, lastAhead)) {
+            publishQueueStatus({
+              line: rendered.text,
+              key,
+              publishedAt: deps.now(),
+            })
+            lastAhead = est.ahead
+          }
         }
       }
     } catch (err) {
@@ -125,16 +164,13 @@ export function withQueueHints(opts: GateOptions): QueueHandle {
     Math.max(0, Math.min(hints.thresholdMs, 2000)),
   )
 
+  if (opts.signal) {
+    opts.signal.addEventListener('abort', stop, { once: true })
+  }
+
   return {
     active: true,
-    dispose: () => {
-      if (stopped) return // 幂等：头/首块/错误多路径都可能触发
-      stopped = true
-      if (timer !== null) clearTimeout(timer)
-      trackForegroundInFlight(opts.baseUrl, -1)
-      complete(ticket)
-      clearQueueStatus(key)
-    },
+    dispose: stop,
   }
 }
 

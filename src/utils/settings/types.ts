@@ -411,6 +411,12 @@ export const SettingsSchema = lazySchema(() =>
             .min(0)
             .max(64)
             .optional(),
+          metricsProbe: z
+            .boolean()
+            .optional()
+            .describe(
+              'false = never send a /metrics probe (vLLM started with --disable-log-stats).',
+            ),
         })
         .optional()
         .describe(

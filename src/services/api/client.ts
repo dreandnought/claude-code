@@ -417,15 +417,10 @@ function buildFetch(
       // 响应头≠受理。实测 vLLM（Anthropic 端点）在请求仍在 waiting 时就先回
       // 200 + SSE 头（+0.15s），body 首块要等准入后才到（排队 100s+ 的请求
       // 首块在 +103s）。若在头到达就 dispose，排队行刚出现就被撕掉。
-      // 以首个 body 数据块或流终止/错误为真正终点。
+      // SSE 以首个有效内容事件为终点；非 SSE 以 body 读完/失败为终点，
+      // 读取器保持惰性，res.json() 仍然可用。
       void Promise.resolve(result)
         .then(res => {
-          // 仅 SSE 流可安全包装；非流式 JSON（sideQuery/classifier 等）在
-          // 响应头到达即结束观察，绝不改动 body。
-          if (!isEventStreamResponse(res)) {
-            h.dispose()
-            return res
-          }
           attachQueueDisposeToBody(res, h.dispose)
           return res
         })
@@ -449,10 +444,15 @@ function isEventStreamResponse(res: Response): boolean {
 }
 
 /**
- * 把 gate 的 dispose 挂到响应 body 的首个数据块（或流终止/被取消）上。
- * 不改动 Response 的其他字段，只替换 body 为包了一层的流。
- * 读取器延迟到首次 pull 才创建：即便调用方误用（非 SSE），也不会在
- * attach 时就锁住原始 body 而破坏 res.json()/res.text()。
+ * 把 gate 的 dispose 挂到响应 body 的正确终点上。
+ *
+ * SSE：只认真正的产出——首个 `content_block_delta`、带 stop_reason 的
+ * `message_delta`、流结束、读取出错或取消。`ping` 与 `message_start` 是
+ * vLLM 在排队期间就会发出的心跳，不能当作受理。
+ *
+ * 非 SSE（sideQuery / classifier 的 JSON）：body 读完或失败才释放，读取器
+ * 仍然延迟到首次 pull 创建，`res.json()` 保持可用。
+ *
  * 任何异常都退化为立即 dispose，绝不影响主请求。
  */
 export function attachQueueDisposeToBody(
@@ -465,6 +465,7 @@ export function attachQueueDisposeToBody(
       dispose()
       return
     }
+    const isSse = isEventStreamResponse(res)
     let done = false
     const finish = (): void => {
       if (done) return
@@ -474,6 +475,9 @@ export function attachQueueDisposeToBody(
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
     const getReader = (): ReadableStreamDefaultReader<Uint8Array> =>
       (reader ??= body.getReader())
+    const decoder = new TextDecoder()
+    let pending = ''
+
     const wrapped = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
@@ -483,7 +487,18 @@ export function attachQueueDisposeToBody(
             controller.close()
             return
           }
-          finish() // 首个数据块 = 已开始产出（排队结束）
+          if (isSse && value) {
+            pending += decoder.decode(value, { stream: true })
+            // 只在完整事件块上判定；半行留在缓冲区等下一块。
+            const blocks = pending.split('\n\n')
+            pending = blocks.pop() ?? ''
+            for (const block of blocks) {
+              if (isReleaseEventBlock(block)) {
+                finish()
+                break
+              }
+            }
+          }
           controller.enqueue(value)
         } catch (err) {
           finish()
@@ -502,4 +517,40 @@ export function attachQueueDisposeToBody(
   } catch {
     dispose()
   }
+}
+
+/**
+ * Whether a complete SSE event block means the model actually produced
+ * something. Keep-alive events (ping, message_start, content_block_start)
+ * arrive while a vLLM request is still queued and must not end the queue line.
+ */
+export function isReleaseEventBlock(block: string): boolean {
+  const text = block.trim()
+  if (!text) return false
+  let type: string | undefined
+  let stopReason: unknown
+  for (const line of text.split('\n')) {
+    const data = line.startsWith('data:') ? line.slice(5).trim() : null
+    if (data === null || data === '[DONE]') continue
+    try {
+      const parsed = JSON.parse(data) as {
+        type?: string
+        delta?: { stop_reason?: unknown }
+      }
+      type ??= parsed.type
+      if (parsed.delta && parsed.delta.stop_reason !== undefined) {
+        stopReason = parsed.delta.stop_reason
+      }
+    } catch {
+      // 非 JSON 数据行：交给下面的兜底判断
+      type ??= 'unknown'
+    }
+  }
+  if (type === 'content_block_delta') return true
+  if (type === 'message_delta') {
+    return stopReason !== undefined && stopReason !== null
+  }
+  if (type === 'message_stop' || type === 'error') return true
+  // 未知事件类型：按产出处理，避免自定义事件让排队行永久挂着。
+  return type === 'unknown'
 }

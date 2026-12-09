@@ -23,7 +23,14 @@ export type ProbeFetch = (
   text(): Promise<string>
 }>
 
-export type EndpointState = 'pending' | 'supported' | 'unsupported'
+/**
+ * `degraded`: the probe could not reach a verdict (timeout, connection
+ * failure, 5xx). The endpoint is neither confirmed nor rejected, so it keeps
+ * being probed and the queue line simply stays silent. Only an authoritative
+ * answer — 404, a non-metrics body, or a body without the vllm:* family —
+ * marks the endpoint `unsupported`.
+ */
+export type EndpointState = 'pending' | 'supported' | 'unsupported' | 'degraded'
 
 interface PerEndpoint {
   state: EndpointState
@@ -111,6 +118,8 @@ export function getVllmQueueHints(): {
   uncertaintyHints: boolean
   calibration: boolean
   maxLocalConcurrency: number
+  /** false = never send a /metrics request (e.g. --disable-log-stats). */
+  metricsProbe: boolean
 } {
   const h =
     getSessionSettingsCache()?.settings?.vllmQueueHints ??
@@ -121,6 +130,7 @@ export function getVllmQueueHints(): {
     uncertaintyHints: h.uncertaintyHints !== false,
     calibration: h.calibration !== false,
     maxLocalConcurrency: numberOr(h.maxLocalConcurrency, 0),
+    metricsProbe: h.metricsProbe !== false,
   }
 }
 
@@ -195,6 +205,9 @@ export async function getSnapshot(
 ): Promise<VllmSnapshot | null> {
   if (getQueueDisplayMode() === 'off') return null
   if (!isPrivateVllmCapableBaseUrl(baseUrl)) return null
+  // Deployment runs vLLM with --disable-log-stats: there is nothing to read,
+  // so zero requests are sent.
+  if (!getVllmQueueHints().metricsProbe) return null
 
   const ep = getEp(endpointKeyOf(baseUrl))
   const now = deps.now()
@@ -240,7 +253,14 @@ async function probeOnce(
     })
     const now = deps.now()
     if (!resp.ok) {
-      registerFailure(ep, now, `http ${resp.status}`)
+      // 5xx is a broken endpoint, not an answer about metrics: stay degraded
+      // and keep probing. Everything else (404, 401, 403, ...) means this URL
+      // does not serve metrics at all.
+      if (resp.status >= 500) {
+        registerDegraded(ep, now, `http ${resp.status}`)
+      } else {
+        registerUnsupported(ep, now, `http ${resp.status}`)
+      }
       return
     }
     const text = await resp.text()
@@ -256,22 +276,24 @@ async function probeOnce(
     updateDiffs(ep, snap)
     ep.lastSnapshot = snap
   } catch (err) {
-    registerFailure(ep, deps.now(), String((err as Error)?.name ?? err))
+    // Timeout / connection failure: no verdict, so never摘牌.
+    registerDegraded(ep, deps.now(), String((err as Error)?.name ?? err))
   } finally {
     clearTimeout(timer)
   }
 }
 
-function registerFailure(ep: PerEndpoint, now: number, reason: string): void {
+function registerDegraded(ep: PerEndpoint, now: number, reason: string): void {
   ep.consecutiveFailures += 1
   ep.lastFailureAt = now
   if (ep.state === 'supported' && ep.lastSnapshot !== null) {
     // 抖动：保留快照与 supported 态，由 model.ts 依 fetchedAt 新鲜度放粗措辞
     return
   }
-  if (ep.consecutiveFailures >= PROBE_FAIL_LIMIT) {
-    registerUnsupported(ep, now, `probe failures: ${reason}`)
+  if (ep.state !== 'degraded') {
+    logForDebugging(`[vllmQueue] endpoint degraded (still probing): ${reason}`)
   }
+  ep.state = 'degraded'
 }
 
 function registerUnsupported(
@@ -303,8 +325,8 @@ function unsupportedBackoffStep(ep: PerEndpoint, now: number): number {
   return 0
 }
 
-function resultFor(ep: PerEndpoint, now: number): VllmSnapshot | null {
-  if (ep.state === 'unsupported') return null
+function resultFor(ep: PerEndpoint, _now: number): VllmSnapshot | null {
+  if (ep.state === 'unsupported' || ep.state === 'degraded') return null
   return ep.lastSnapshot
 }
 

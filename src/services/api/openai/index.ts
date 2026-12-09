@@ -757,6 +757,57 @@ function isOfficialOpenAIEndpoint(endpoint?: string): boolean {
  * 首个 item / 流终止 / 抛错时才 dispose。Proxy 只为拦截 Symbol.asyncIterator，
  * 其余属性与方法透传（函数绑定回原对象，避免破坏 SDK 的私有字段）。
  */
+/**
+ * Whether an OpenAI stream chunk means the model actually produced something.
+ *
+ * A vLLM endpoint can emit keep-alive / metadata chunks while the request is
+ * still queued, so only a text, reasoning or tool-call delta, a finish reason,
+ * or the end of the stream ends the queue line.
+ */
+export function isReleaseStreamChunk(chunk: unknown): boolean {
+  if (chunk === null || chunk === undefined) return false
+  if (typeof chunk === 'string') {
+    return (
+      /"content"\s*:\s*"(?!")/.test(chunk) ||
+      /"reasoning(?:_content)?"\s*:\s*"(?!")/.test(chunk) ||
+      /"tool_calls"\s*:\s*\[\s*\{/.test(chunk) ||
+      /"finish_reason"\s*:\s*"(?!null)/.test(chunk) ||
+      chunk.trim() === '[DONE]'
+    )
+  }
+  const choices = (chunk as { choices?: unknown }).choices
+  if (!Array.isArray(choices)) {
+    // 未知结构：按产出处理，避免排队行永久挂着。
+    return true
+  }
+  for (const choice of choices as Array<{
+    finish_reason?: unknown
+    delta?: Record<string, unknown>
+  }>) {
+    if (choice?.finish_reason !== undefined && choice.finish_reason !== null) {
+      return true
+    }
+    const delta = choice?.delta
+    if (!delta) continue
+    if (typeof delta.content === 'string' && delta.content.length > 0) {
+      return true
+    }
+    if (
+      typeof delta.reasoning_content === 'string' &&
+      delta.reasoning_content.length > 0
+    ) {
+      return true
+    }
+    if (typeof delta.reasoning === 'string' && delta.reasoning.length > 0) {
+      return true
+    }
+    if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+      return true
+    }
+  }
+  return false
+}
+
 export function gateStreamUntilFirstChunk<T extends AsyncIterable<unknown>>(
   stream: T,
   dispose: () => void,
@@ -778,7 +829,9 @@ export function gateStreamUntilFirstChunk<T extends AsyncIterable<unknown>>(
             async next() {
               try {
                 const r = await inner.next()
-                finish()
+                if (r.done === true || isReleaseStreamChunk(r.value)) {
+                  finish()
+                }
                 return r
               } catch (err) {
                 finish()

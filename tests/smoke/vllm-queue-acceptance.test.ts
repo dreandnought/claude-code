@@ -147,17 +147,16 @@ describe('behavior matrix row: off', () => {
 // ---------- 4. 行为矩阵行3：不可达端点静默（验收13） ----------
 
 describe('behavior matrix row: vllm + unreachable endpoint', () => {
-  test('404 on /metrics: 3 probe attempts then unsupported, zero display, zero further fetch', async () => {
+  test('404 on /metrics: one authoritative probe then unsupported, zero display, zero further fetch', async () => {
     const f = fetcher('', false)
     const d = deps(f)
     // 直接驱动 probe（gate 首拍有 ≤2s 延迟，这里用 probe 层 API 钉次数语义）
     const { getSnapshot } = await import(
       '../../src/services/api/vllmQueue/probe'
     )
-    for (let k = 0; k < 3; k++) {
-      expect(await getSnapshot(BASE, d)).toBeNull()
-    }
-    expect(fetchCount).toBe(3)
+    // 404 是权威答案：一次即摘牌，不再重复请求。
+    expect(await getSnapshot(BASE, d)).toBeNull()
+    expect(fetchCount).toBe(1)
     expect(getStateForEndpoint(BASE)).toBe('unsupported')
 
     // 摘牌后：退避窗口内任何前台请求都零 fetch 零显示

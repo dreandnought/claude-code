@@ -207,21 +207,19 @@ describe('probe unsupported semantics', () => {
     expect(getStateForEndpoint(BASE)).toBe('unsupported')
   })
 
-  test('404 x PROBE_FAIL_LIMIT → unsupported; backoff window zero fetch; reprobe recovers', async () => {
+  test('404 → immediate unsupported; backoff window zero fetch; reprobe recovers', async () => {
     const responses = [
-      { status: 404, body: '' },
-      { status: 404, body: '' },
       { status: 404, body: '' },
       { status: 200, body: MODERN_METRICS },
     ]
     const f = makeFetcher(responses)
     const deps = { fetchImpl: f.fetch, now: () => clock }
 
-    for (let k = 0; k < PROBE_FAIL_LIMIT; k++) {
-      await getSnapshot(BASE, deps)
-      clock += 5000
-    }
+    // 404 是权威答案：一次即摘牌，不再重复请求。
+    const first = await getSnapshot(BASE, deps)
+    expect(first).toBeNull()
     expect(getStateForEndpoint(BASE)).toBe('unsupported')
+    expect(f.calls()).toBe(1)
     const callsAtUnsupported = f.calls()
 
     // 退避窗口内：零 fetch
@@ -237,18 +235,50 @@ describe('probe unsupported semantics', () => {
     expect(getStateForEndpoint(BASE)).toBe('supported')
   })
 
-  test('repeated network errors (timeout) hit fail limit → unsupported', async () => {
+  test('three consecutive timeouts stay degraded and keep probing', async () => {
     const f = makeFetcher([
       { error: 'timeout' },
       { error: 'timeout' },
       { error: 'timeout' },
+      { status: 200, body: MODERN_METRICS },
     ])
     const deps = { fetchImpl: f.fetch, now: () => clock }
     for (let k = 0; k < PROBE_FAIL_LIMIT; k++) {
-      await getSnapshot(BASE, deps)
+      expect(await getSnapshot(BASE, deps)).toBeNull()
+      expect(getStateForEndpoint(BASE)).toBe('degraded')
       clock += 5000
     }
-    expect(getStateForEndpoint(BASE)).toBe('unsupported')
+    // 恢复后立即重新可用，不进入退避窗口。
+    const recovered = await getSnapshot(BASE, deps)
+    expect(recovered).not.toBeNull()
+    expect(getStateForEndpoint(BASE)).toBe('supported')
+  })
+
+  test('5xx is degraded, never unsupported', async () => {
+    const f = makeFetcher([
+      { status: 503, body: 'gateway down' },
+      { status: 500, body: 'boom' },
+    ])
+    const deps = { fetchImpl: f.fetch, now: () => clock }
+    expect(await getSnapshot(BASE, deps)).toBeNull()
+    expect(getStateForEndpoint(BASE)).toBe('degraded')
+    expect(await getSnapshot(BASE, deps)).toBeNull()
+    expect(getStateForEndpoint(BASE)).toBe('degraded')
+  })
+
+  test('metricsProbe=false → zero fetch and explicit state', async () => {
+    setSessionSettingsCache({
+      settings: {
+        queueDisplay: 'vllm',
+        vllmQueueHints: { metricsProbe: false },
+      },
+      errors: [],
+    } as never)
+    const f = makeFetcher([{ status: 200, body: MODERN_METRICS }])
+    const deps = { fetchImpl: f.fetch, now: () => clock }
+    expect(await getSnapshot(BASE, deps)).toBeNull()
+    expect(f.calls()).toBe(0)
+    expect(getStateForEndpoint(BASE)).toBe('pending')
   })
 })
 
