@@ -12,7 +12,6 @@ import {
   isAutoCompactEnabled,
   type AutoCompactTrackingState,
 } from './services/compact/autoCompact.js'
-import { buildPostCompactMessages } from './services/compact/compact.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
 const reactiveCompact = feature('REACTIVE_COMPACT')
   ? (require('./services/compact/reactiveCompact.js') as typeof import('./services/compact/reactiveCompact.js'))
@@ -50,6 +49,8 @@ import {
   resetProvisionalOverflowDownscale,
 } from './services/api/errors.js'
 import { resetLongContextDispatchBudget } from './services/api/longContext.js'
+import { BlockingRecoveryCoordinator } from './services/compact/blockingRecovery.js'
+import { commitCompaction } from './services/compact/commit.js'
 import { logAntError, logForDebugging } from './utils/debug.js'
 import {
   createUserMessage,
@@ -490,12 +491,14 @@ async function* queryLoop(
       messages,
       autoCompactTracking,
       maxOutputTokensRecoveryCount,
-      hasAttemptedReactiveCompact,
       maxOutputTokensOverride,
       pendingToolUseSummary,
       stopHookActive,
       turnCount,
     } = state
+    // `let`: the blocking-limit recovery below can consume this turn's single
+    // reactive attempt before the post-stream path ever runs.
+    let hasAttemptedReactiveCompact = state.hasAttemptedReactiveCompact
 
     // Skill discovery prefetch — per-iteration (uses findWritePivot guard
     // that returns early on non-write iterations). Discovery runs while the
@@ -740,21 +743,17 @@ async function* queryLoop(
       // compact. recompactionInfo (autoCompact.ts:190) already captured the
       // old values for turnsSincePreviousCompact/previousCompactTurnId before
       // the call, so this reset doesn't lose those.
-      tracking = {
-        compacted: true,
+      const preSendCommit = yield* commitCompaction({
+        compactionResult,
+        toolUseContext,
+        tracking,
         turnId: deps.uuid(),
-        turnCounter: 0,
         consecutiveFailures: 0,
-      }
-
-      const postCompactMessages = buildPostCompactMessages(compactionResult)
-
-      for (const message of postCompactMessages) {
-        yield message
-      }
-
+      })
       // Continue on with the current query call using the post compact messages
-      messagesForQuery = postCompactMessages
+      messagesForQuery = preSendCommit.messages
+      toolUseContext = preSendCommit.toolUseContext
+      tracking = preSendCommit.tracking
     } else if (consecutiveFailures !== undefined) {
       // Autocompact failed — propagate failure count so the circuit breaker
       // can stop retrying on the next iteration.
@@ -840,6 +839,16 @@ async function* queryLoop(
         (contextCollapse?.isContextCollapseEnabled() ?? false) &&
         isAutoCompactEnabled()
     }
+    // One compaction attempt per turn for the blocking limit: reactive compact
+    // and autocompact send the same summary request, so a failure is reused
+    // instead of being retried through the other channel.
+    const blockingRecovery = new BlockingRecoveryCoordinator({
+      reactiveEnabled: reactiveCompact?.isReactiveCompactEnabled() ?? false,
+      autoCompactEnabled: isAutoCompactEnabled(),
+    })
+    if (compactionResult) {
+      blockingRecovery.recordAttempt()
+    }
     // Payload estimate (system + tools + full messages) for the case where no
     // message carries a usable server usage — an endpoint that reports no
     // input tokens would otherwise make the whole context look nearly empty
@@ -861,9 +870,6 @@ async function* queryLoop(
       !compactionResult &&
       querySource !== 'compact' &&
       querySource !== 'session_memory' &&
-      !(
-        reactiveCompact?.isReactiveCompactEnabled() && isAutoCompactEnabled()
-      ) &&
       !collapseOwnsIt
     ) {
       const { isAtBlockingLimit } = calculateTokenWarningState(
@@ -872,11 +878,82 @@ async function* queryLoop(
         toolUseContext.options.mainLoopModel,
       )
       if (isAtBlockingLimit) {
-        yield createAssistantAPIErrorMessage({
-          content: PROMPT_TOO_LONG_ERROR_MESSAGE,
-          error: 'invalid_request',
-        })
-        return { reason: 'blocking_limit' }
+        // P2-2: the blocking limit is enforced again even when reactive
+        // compact and autocompact are both on. Recovery gets exactly one
+        // compaction attempt this turn; if it cannot shrink the history the
+        // main request is never sent and a synthetic PTL is surfaced.
+        const channel = blockingRecovery.next()
+        let recovered = false
+        if (channel === 'reactive' && reactiveCompact) {
+          const compacted = await reactiveCompact.tryReactiveCompact({
+            hasAttempted: hasAttemptedReactiveCompact,
+            querySource,
+            aborted: toolUseContext.abortController.signal.aborted,
+            messages: messagesForQuery,
+            cacheSafeParams: {
+              systemPrompt,
+              userContext,
+              systemContext,
+              toolUseContext,
+              forkContextMessages: messagesForQuery,
+            },
+          })
+          if (compacted) {
+            hasAttemptedReactiveCompact = true
+            const commit = yield* commitCompaction({
+              compactionResult: compacted,
+              toolUseContext,
+              tracking,
+              turnId: deps.uuid(),
+            })
+            messagesForQuery = commit.messages
+            toolUseContext = commit.toolUseContext
+            tracking = commit.tracking
+            snipTokensFreed = 0
+            recovered = true
+          } else {
+            blockingRecovery.recordFailure()
+          }
+        } else if (channel === 'autocompact') {
+          const blockingResult = await deps.autocompact(
+            messagesForQuery,
+            toolUseContext,
+            {
+              systemPrompt,
+              userContext,
+              systemContext,
+              toolUseContext,
+              forkContextMessages: messagesForQuery,
+            },
+            querySource,
+            tracking,
+            snipTokensFreed,
+          )
+          if (blockingResult.compactionResult) {
+            const commit = yield* commitCompaction({
+              compactionResult: blockingResult.compactionResult,
+              toolUseContext,
+              tracking,
+              turnId: deps.uuid(),
+              consecutiveFailures: blockingResult.consecutiveFailures,
+            })
+            messagesForQuery = commit.messages
+            toolUseContext = commit.toolUseContext
+            tracking = commit.tracking
+            snipTokensFreed = 0
+            recovered = true
+          } else {
+            blockingRecovery.recordFailure()
+          }
+        }
+
+        if (!recovered) {
+          yield createAssistantAPIErrorMessage({
+            content: PROMPT_TOO_LONG_ERROR_MESSAGE,
+            error: 'invalid_request',
+          })
+          return { reason: 'blocking_limit' }
+        }
       }
     }
 
@@ -908,26 +985,25 @@ async function* queryLoop(
           snipTokensFreed,
         )
         if (predictiveResult.compactionResult) {
-          const predictivePostCompact = buildPostCompactMessages(
-            predictiveResult.compactionResult,
-          )
-          // Yield like the pre-send autocompact (:735) and reactive paths.
-          // Without this the boundary/summary never reach the transcript or
-          // the caller's history: the in-memory conversation stays at full
+          // Yield like the pre-send autocompact and reactive paths. Without
+          // this the boundary/summary never reach the transcript or the
+          // caller's history: the in-memory conversation stays at full
           // pre-compact size and every LATER turn re-estimates it and
           // starves (2026-12-08 T0.3 real-machine deadlock).
-          for (const msg of predictivePostCompact) {
-            yield msg
-          }
-          messagesForQuery = predictivePostCompact
+          const commit = yield* commitCompaction({
+            compactionResult: predictiveResult.compactionResult,
+            toolUseContext,
+            tracking,
+            turnId: deps.uuid(),
+            consecutiveFailures: predictiveResult.consecutiveFailures,
+          })
+          messagesForQuery = commit.messages
+          toolUseContext = commit.toolUseContext
+          tracking = commit.tracking
           snipTokensFreed = 0
-          tracking = tracking
-            ? {
-                ...tracking,
-                compacted: true,
-                consecutiveFailures: predictiveResult.consecutiveFailures ?? 0,
-              }
-            : tracking
+          blockingRecovery.recordAttempt()
+        } else {
+          blockingRecovery.recordFailure()
         }
       }
     }
@@ -1480,14 +1556,16 @@ async function* queryLoop(
             )
           }
 
-          const postCompactMessages = buildPostCompactMessages(compacted)
-          for (const msg of postCompactMessages) {
-            yield msg
-          }
-          const next: State = {
-            messages: postCompactMessages,
+          const commit = yield* commitCompaction({
+            compactionResult: compacted,
             toolUseContext,
-            autoCompactTracking: undefined,
+            tracking,
+            turnId: deps.uuid(),
+          })
+          const next: State = {
+            messages: commit.messages,
+            toolUseContext: commit.toolUseContext,
+            autoCompactTracking: commit.tracking,
             maxOutputTokensRecoveryCount,
             hasAttemptedReactiveCompact: true,
             maxOutputTokensOverride: undefined,
@@ -1550,33 +1628,29 @@ async function* queryLoop(
             snipTokensFreed,
           )
           if (budgetResult.compactionResult) {
-            const postCompactMessages = buildPostCompactMessages(
-              budgetResult.compactionResult,
-            )
             // Persist + surface the compaction the same way the reactive
-            // 413 path (and the pre-send autocompact at :735) does. Without
+            // 413 path (and the pre-send autocompact) does. Without
             // yielding, the boundary/summary never reach the transcript or
             // the caller's in-memory history: every LATER turn re-estimates
             // the full pre-compact context and starves forever (2026-12-08
             // real-machine T0.3: observed learning dropped the window 300k →
             // 262k, then W4/W5 deadlocked at ~113% despite a successful
             // compaction in W3).
-            for (const msg of postCompactMessages) {
-              yield msg
-            }
-            messagesForQuery = postCompactMessages
-            snipTokensFreed = 0
-            tracking = tracking
-              ? {
-                  ...tracking,
-                  compacted: true,
-                  consecutiveFailures: budgetResult.consecutiveFailures ?? 0,
-                }
-              : tracking
-            state = {
-              messages: postCompactMessages,
+            const commit = yield* commitCompaction({
+              compactionResult: budgetResult.compactionResult,
               toolUseContext,
-              autoCompactTracking: tracking,
+              tracking,
+              turnId: deps.uuid(),
+              consecutiveFailures: budgetResult.consecutiveFailures,
+            })
+            messagesForQuery = commit.messages
+            toolUseContext = commit.toolUseContext
+            tracking = commit.tracking
+            snipTokensFreed = 0
+            state = {
+              messages: commit.messages,
+              toolUseContext: commit.toolUseContext,
+              autoCompactTracking: commit.tracking,
               maxOutputTokensRecoveryCount,
               hasAttemptedReactiveCompact,
               maxOutputTokensOverride: undefined,

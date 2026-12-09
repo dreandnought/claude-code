@@ -51,6 +51,8 @@ import {
   tokenStatsToStatsigMetrics,
 } from '../../utils/contextAnalysis.js'
 import { logForDebugging } from '../../utils/debug.js'
+import { isFirstPartyAnthropicBaseUrl } from '../../utils/model/providers.js'
+import { isTruncatedStopReason } from '../api/longContext.js'
 import { hasExactErrorMessage } from '../../utils/errors.js'
 import { cacheToObject } from '../../utils/fileStateCache.js'
 import {
@@ -303,18 +305,55 @@ export const ERROR_MESSAGE_PROMPT_TOO_LONG =
   'Conversation too long to summarize. Try /compact to manually clear conversation history, or start a new session with /clear.'
 
 /**
+ * Pick the shrink strategy for one retry attempt.
+ *
+ * - A server that told us exactly how much to remove (`tokenGap`) gets a
+ *   targeted drop of the oldest API rounds.
+ * - Everything else — a PTL without numbers, or a summary that came back
+ *   truncated — falls back to a budget shrink (`compactInputBudget × 0.7^n`),
+ *   which guarantees the estimated input strictly decreases on every attempt
+ *   and keeps at least one complete API round.
+ *
+ * Returns null when the retry budget is exhausted or nothing can be dropped.
+ */
+function shrinkForRetry(params: {
+  messages: Message[]
+  ptlResponse: AssistantMessage | null
+  summaryTruncated: boolean
+  retryBudget: number
+  attempts: number
+}): Message[] | null {
+  const { messages, ptlResponse, summaryTruncated, retryBudget, attempts } =
+    params
+  if (attempts > MAX_PTL_RETRIES) return null
+  if (!summaryTruncated && ptlResponse) {
+    const tokenGap = getPromptTooLongTokenGap(ptlResponse)
+    if (tokenGap !== undefined) {
+      return truncateHeadForPTLRetry(messages, ptlResponse)
+    }
+  }
+  return truncateHeadToTokenBudget(messages, retryBudget)
+}
+
+/**
  * Did the summarizer stop because it ran out of output budget? A truncated
  * summary is not an error message, so the PTL retry loop never sees it — it
  * would be accepted as the conversation's summary and silently lose most of
  * the history.
+ *
+ * Self-hosted endpoints get a stricter reading (see isTruncatedStopReason):
+ * `length`, a missing stop reason and unrecognized values all count as
+ * truncation so the caller shrinks the input and retries.
  */
-export function isTruncatedSummaryResponse(msg: AssistantMessage): boolean {
+export function isTruncatedSummaryResponse(
+  msg: AssistantMessage,
+  options?: { isSelfHosted?: boolean },
+): boolean {
   const stopReason = (msg.message as { stop_reason?: unknown } | undefined)
     ?.stop_reason
-  return (
-    stopReason === 'max_tokens' ||
-    stopReason === 'model_context_window_exceeded'
-  )
+  return isTruncatedStopReason(stopReason, {
+    isSelfHosted: options?.isSelfHosted ?? false,
+  })
 }
 
 /**
@@ -614,7 +653,9 @@ export async function compactConversation(
         cacheSafeParams: retryCacheSafeParams,
       })
       summary = getAssistantMessageText(summaryResponse)
-      const summaryTruncated = isTruncatedSummaryResponse(summaryResponse)
+      const summaryTruncated = isTruncatedSummaryResponse(summaryResponse, {
+        isSelfHosted: !isFirstPartyAnthropicBaseUrl(),
+      })
       if (
         !summaryTruncated &&
         !summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE)
@@ -627,13 +668,18 @@ export async function compactConversation(
       // Each attempt tightens the target (70% of the last), because the first
       // retry may already fit the budget on paper while the server still cuts.
       const retryBudget = Math.floor(compactInputBudget * 0.7 ** ptlAttempts)
-      const truncated =
-        ptlAttempts <= MAX_PTL_RETRIES
-          ? summaryTruncated
-            ? truncateHeadToTokenBudget(messagesToSummarize, retryBudget)
-            : truncateHeadForPTLRetry(messagesToSummarize, summaryResponse)
-          : null
+      const truncated = shrinkForRetry({
+        messages: messagesToSummarize,
+        ptlResponse: summaryResponse,
+        summaryTruncated,
+        retryBudget,
+        attempts: ptlAttempts,
+      })
       if (!truncated || truncated === messagesToSummarize) {
+        logForDebugging(
+          `compact: giving up after ${ptlAttempts} inner shrink attempts (${summaryTruncated ? 'summary truncated' : 'prompt too long'})`,
+          { level: 'warn' },
+        )
         logEvent('tengu_compact_failed', {
           reason: (summaryTruncated
             ? 'summary_truncated'
@@ -1064,7 +1110,9 @@ export async function partialCompactConversation(
         cacheSafeParams: retryCacheSafeParams,
       })
       summary = getAssistantMessageText(summaryResponse)
-      const summaryTruncated = isTruncatedSummaryResponse(summaryResponse)
+      const summaryTruncated = isTruncatedSummaryResponse(summaryResponse, {
+        isSelfHosted: !isFirstPartyAnthropicBaseUrl(),
+      })
       if (
         !summaryTruncated &&
         !summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE)
@@ -1076,13 +1124,18 @@ export async function partialCompactConversation(
       const partialRetryBudget = Math.floor(
         partialInputBudget * 0.7 ** ptlAttempts,
       )
-      const truncated =
-        ptlAttempts <= MAX_PTL_RETRIES
-          ? summaryTruncated
-            ? truncateHeadToTokenBudget(apiMessages, partialRetryBudget)
-            : truncateHeadForPTLRetry(apiMessages, summaryResponse)
-          : null
+      const truncated = shrinkForRetry({
+        messages: apiMessages,
+        ptlResponse: summaryResponse,
+        summaryTruncated,
+        retryBudget: partialRetryBudget,
+        attempts: ptlAttempts,
+      })
       if (!truncated || truncated === apiMessages) {
+        logForDebugging(
+          `partial compact: giving up after ${ptlAttempts} inner shrink attempts (${summaryTruncated ? 'summary truncated' : 'prompt too long'})`,
+          { level: 'warn' },
+        )
         logEvent('tengu_partial_compact_failed', {
           reason: (summaryTruncated
             ? 'summary_truncated'

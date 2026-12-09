@@ -31,6 +31,7 @@ import {
   getNonstreamingFallbackTimeoutMs as getNonstreamingFallbackTimeoutMsFor,
   getStreamIdleTimeoutMs,
   isStreamWatchdogEnabled,
+  normalizeStopReason,
 } from './longContext.js'
 import {
   getAttributionHeader,
@@ -2424,7 +2425,13 @@ async function* queryModel(
             // replacement ({ ...lastMsg.message, usage }) would disconnect
             // the queued reference; direct mutation ensures the transcript
             // captures the final values.
-            stopReason = part.delta.stop_reason
+            // Self-hosted Anthropic-compatible engines leak OpenAI-style
+            // `length` through the Anthropic shape; normalize it so every
+            // downstream consumer (compaction truncation check, transcript)
+            // sees the Anthropic vocabulary.
+            stopReason = normalizeStopReason(part.delta.stop_reason, {
+              isSelfHosted: !isFirstPartyAnthropicBaseUrl(),
+            }) as typeof part.delta.stop_reason
 
             const lastMsg = newMessages.at(-1)
             if (lastMsg) {
@@ -3050,7 +3057,9 @@ async function* queryModel(
       const fallbackUsage = fallbackMessage.message
         .usage as BetaMessageDeltaUsage
       usage = updateUsage(EMPTY_USAGE, fallbackUsage)
-      stopReason = fallbackMessage.message.stop_reason as BetaStopReason
+      stopReason = normalizeStopReason(fallbackMessage.message.stop_reason, {
+        isSelfHosted: !isFirstPartyAnthropicBaseUrl(),
+      }) as BetaStopReason
       const fallbackCost = calculateUSDCost(
         resolvedModel,
         fallbackUsage as unknown as BetaUsage,

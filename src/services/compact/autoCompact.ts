@@ -432,8 +432,14 @@ export async function autoCompactIfNeeded(
     // Increment consecutive failure count for circuit breaker.
     // The caller threads this through autoCompactTracking so the
     // next query loop iteration can skip futile retry attempts.
+    // This is the OUTER counter: one increment per compactConversation
+    // call, no matter how many PTL shrink attempts happened inside it.
     const prevFailures = tracking?.consecutiveFailures ?? 0
     const nextFailures = prevFailures + 1
+    logForDebugging(
+      `autocompact: outer failure ${nextFailures}/${MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES} (inner PTL attempts are counted separately in compact.ts)`,
+      { level: 'warn' },
+    )
     if (nextFailures >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES) {
       logForDebugging(
         `autocompact: circuit breaker tripped after ${nextFailures} consecutive failures — skipping future attempts this session`,

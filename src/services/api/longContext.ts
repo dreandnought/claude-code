@@ -120,6 +120,57 @@ export function createStreamIdleWatchdog(options: {
   return { reset, clear }
 }
 
+/**
+ * Stop reasons that mean "the model finished on its own".
+ * Anything else on a self-hosted endpoint is either a truncation signal or a
+ * shape we do not understand — and an un-understood shape must never be
+ * accepted as a complete summary.
+ */
+export const COMPLETE_STOP_REASONS: readonly string[] = [
+  'end_turn',
+  'stop_sequence',
+  'tool_use',
+  'pause_turn',
+  'refusal',
+]
+
+/**
+ * Self-hosted Anthropic-compatible engines leak OpenAI-style `finish_reason`
+ * values (`length`) through the Anthropic shape. Normalizing here keeps the
+ * rest of the pipeline on the Anthropic vocabulary.
+ */
+export function normalizeStopReason(
+  raw: unknown,
+  options: { isSelfHosted: boolean },
+): unknown {
+  if (!options.isSelfHosted) return raw
+  if (raw === 'length') return 'max_tokens'
+  return raw
+}
+
+/**
+ * Whether a summary response must be treated as cut off.
+ *
+ * Official endpoints keep the Anthropic contract: only `max_tokens` and
+ * `model_context_window_exceeded` count. Self-hosted endpoints additionally
+ * report `length`, and some omit the stop reason entirely when the answer was
+ * cut — for those, a missing or unrecognized stop reason is treated as
+ * truncation so the caller shrinks the input and retries instead of writing a
+ * half summary into the transcript.
+ */
+export function isTruncatedStopReason(
+  raw: unknown,
+  options: { isSelfHosted: boolean },
+): boolean {
+  if (raw === 'max_tokens' || raw === 'model_context_window_exceeded') {
+    return true
+  }
+  if (!options.isSelfHosted) return false
+  if (raw === 'length') return true
+  if (typeof raw !== 'string' || raw.trim() === '') return true
+  return !COMPLETE_STOP_REASONS.includes(raw)
+}
+
 export class LongContextDispatchExhaustedError extends Error {
   constructor(
     public readonly used: number,
