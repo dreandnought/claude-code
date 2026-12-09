@@ -49,6 +49,7 @@ import {
   contextWindowSettingWarnings,
   filterInvalidPermissionRules,
   openaiCompatWindowHint,
+  sanitizeContextWindowSettings,
   formatZodError,
   type SettingsWithErrors,
   type ValidationError,
@@ -216,8 +217,11 @@ function parseSettingsFileUncached(path: string): {
 
     // Filter invalid permission rules before schema validation so one bad
     // rule doesn't cause the entire settings file to be rejected.
+    // Same for modelContextWindows: one out-of-range entry used to fail the
+    // whole file (settings: null) while the warning claimed it was ignored.
     const ruleWarnings = [
       ...filterInvalidPermissionRules(data, path),
+      ...sanitizeContextWindowSettings(data, path),
       ...contextWindowSettingWarnings(data, path),
       ...openaiCompatWindowHint(data, path),
     ]

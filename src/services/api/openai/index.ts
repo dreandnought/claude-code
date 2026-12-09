@@ -67,6 +67,7 @@ import {
 } from '../../../utils/context.js'
 import {
   API_ERROR_MESSAGE_PREFIX,
+  createPromptTooLongErrorMessage,
   detectContextOverflowError,
 } from '../errors.js'
 import { recordObservedContextLimit } from '../../../utils/contextLimitOverride.js'
@@ -261,10 +262,10 @@ export async function* queryModelOpenAI(
   StreamEvent | AssistantMessage | SystemAPIErrorMessage,
   void
 > {
+  // 1. Resolve model name. Hoisted above the try so the catch block can learn
+  //    against the exact model the request was budgeted with.
+  const openaiModel = resolveOpenAIModel(options.model)
   try {
-    // 1. Resolve model name
-    const openaiModel = resolveOpenAIModel(options.model)
-
     // 2. Normalize messages using shared preprocessing
     const messagesForAPI = normalizeMessagesForAPI(messages, tools)
 
@@ -665,16 +666,19 @@ export async function* queryModelOpenAI(
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error)
     logForDebugging(`[OpenAI] Error: ${errorMessage}`, { level: 'error' })
-    const overflow = learnContextOverflowFromError(options.model, error)
+    // Learn against the model the endpoint actually saw: getRequestBudget
+    // above budgets with `openaiModel`, so a value recorded under
+    // `options.model` would never be read back on the next turn.
+    const overflow = learnContextOverflowFromError(openaiModel, error)
     if (overflow) {
-      yield createAssistantAPIErrorMessage({
-        content: `${API_ERROR_MESSAGE_PREFIX}: prompt too long — learned limit ${overflow.limit ?? 'unknown'} for ${options.model}; retrying with a smaller context next turn`,
-        apiError: 'api_error',
-        errorDetails: overflow.detail,
-        error: (error instanceof Error
-          ? error
-          : new Error(String(error))) as unknown as SDKAssistantMessageError,
-      })
+      logForDebugging(
+        `[OpenAI] context overflow: session model=${options.model} upstream model=${openaiModel} learned limit=${overflow.limit ?? 'unknown'}`,
+        { level: 'info' },
+      )
+      // Same PTL contract as the Anthropic path: query.ts recognizes the
+      // message, gives reactive compact one attempt and retries with the
+      // compacted history in THIS turn.
+      yield createPromptTooLongErrorMessage(overflow.detail)
       return
     }
     yield createAssistantAPIErrorMessage({

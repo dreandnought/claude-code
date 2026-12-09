@@ -221,6 +221,85 @@ export function validateSettingsFileContent(content: string):
  * This prevents one bad rule from poisoning the entire settings file.
  * Returns warnings for each filtered rule.
  */
+/** Bounds accepted by SettingsSchema().modelContextWindows. */
+const CONTEXT_WINDOW_MIN = 4_096
+const CONTEXT_WINDOW_MAX = 10_000_000
+
+/**
+ * Coerce a raw `modelContextWindows` value the same way
+ * `z.coerce.number().int()` does, without committing to a rewrite: numeric
+ * strings stay strings in the data so the schema keeps owning the conversion.
+ * Returns undefined for anything the schema would reject.
+ */
+function coerceContextWindowValue(value: unknown): number | undefined {
+  let numeric: number
+  if (typeof value === 'number') {
+    numeric = value
+  } else if (typeof value === 'string') {
+    if (value.trim() === '') return undefined
+    numeric = Number(value)
+  } else {
+    return undefined
+  }
+  if (!Number.isFinite(numeric) || !Number.isInteger(numeric)) return undefined
+  if (numeric < CONTEXT_WINDOW_MIN || numeric > CONTEXT_WINDOW_MAX) {
+    return undefined
+  }
+  return numeric
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Pre-schema sanitizer for `modelContextWindows` (G8, 2026-12-08 follow-up).
+ *
+ * The schema validates the whole record as one unit, so a single bad entry
+ * used to fail the entire file: `settings: null` and every other key in the
+ * file silently dropped, while the warning claimed only that entry was
+ * ignored. Invalid entries are now removed here — one warning per removed
+ * entry — and the rest of the file keeps validating.
+ */
+export function sanitizeContextWindowSettings(
+  data: unknown,
+  filePath: string,
+): ValidationError[] {
+  if (!isPlainObject(data)) return []
+  if (!('modelContextWindows' in data)) return []
+  const windows = data.modelContextWindows
+  if (windows === undefined) return []
+
+  const warnings: ValidationError[] = []
+
+  if (!isPlainObject(windows)) {
+    delete data.modelContextWindows
+    warnings.push({
+      file: filePath,
+      path: 'modelContextWindows',
+      message: `modelContextWindows must be an object of {model: tokens}; the field was removed and the rest of this file stays in effect.`,
+      invalidValue: windows,
+      suggestion: `Declare it as e.g. "modelContextWindows": {"<model>": 262144}.`,
+    })
+    return warnings
+  }
+
+  for (const [model, value] of Object.entries(windows)) {
+    if (coerceContextWindowValue(value) !== undefined) continue
+    delete windows[model]
+    warnings.push({
+      file: filePath,
+      path: `modelContextWindows.${model}`,
+      message:
+        `Invalid context window for "${model}" — the entry was removed (expected an integer between ` +
+        `${CONTEXT_WINDOW_MIN} and ${CONTEXT_WINDOW_MAX}); the rest of this settings file stays in effect.`,
+      invalidValue: value,
+      suggestion: `Declare the endpoint's real window, e.g. "modelContextWindows": {"${model}": 262144}.`,
+    })
+  }
+  return warnings
+}
+
 /**
  * Cross-field sanity warnings for the context-window knobs (G8, 2026-12-08).
  * Non-fatal: nothing is modified, we only explain relationships the user may
@@ -239,10 +318,10 @@ export function contextWindowSettingWarnings(
   const cap = obj.maxContextTokens
   const windows = obj.modelContextWindows
   if (typeof cap === 'number' && Number.isFinite(cap)) {
-    if (windows && typeof windows === 'object') {
-      const entries = Object.values(windows as Record<string, unknown>).filter(
-        (v): v is number => typeof v === 'number' && Number.isFinite(v),
-      )
+    if (isPlainObject(windows)) {
+      const entries = Object.values(windows)
+        .map(coerceContextWindowValue)
+        .filter((v): v is number => v !== undefined)
       if (entries.length > 0 && cap > Math.max(...entries)) {
         warnings.push({
           file: filePath,
@@ -251,18 +330,6 @@ export function contextWindowSettingWarnings(
             `maxContextTokens (${cap}) is above every declared modelContextWindows value — it has no effect. ` +
             `maxContextTokens only clamps the usable budget DOWN; the endpoint's real capacity lives in modelContextWindows.`,
           suggestion: `Remove maxContextTokens or set it below the model's window (${Math.max(...entries)}).`,
-        })
-      }
-    }
-  }
-  if (windows && typeof windows === 'object') {
-    for (const [k, v] of Object.entries(windows as Record<string, unknown>)) {
-      if (typeof v !== 'number' || !Number.isFinite(v)) {
-        warnings.push({
-          file: filePath,
-          path: `modelContextWindows.${k}`,
-          message: `Non-numeric window for "${k}" was ignored; falls back to the 200K default resolution.`,
-          invalidValue: v,
         })
       }
     }

@@ -62,6 +62,25 @@ export function startsWithApiErrorPrefix(text: string): boolean {
 }
 export const PROMPT_TOO_LONG_ERROR_MESSAGE = 'Prompt is too long'
 
+/**
+ * Single builder for the prompt-too-long contract shared by every provider.
+ *
+ * `content` stays generic because the UI and query.ts match on the exact
+ * string (isPromptTooLongMessage); the raw provider text goes into
+ * `errorDetails`, which reactive compact parses for the token gap. Producing
+ * this shape from one place is what lets the OpenAI path reach the same
+ * recovery as the Anthropic path.
+ */
+export function createPromptTooLongErrorMessage(
+  errorDetails: string,
+): AssistantMessage {
+  return createAssistantAPIErrorMessage({
+    content: PROMPT_TOO_LONG_ERROR_MESSAGE,
+    error: 'invalid_request',
+    errorDetails,
+  })
+}
+
 export function isPromptTooLongMessage(msg: AssistantMessage): boolean {
   if (!msg.isApiErrorMessage) {
     return false
@@ -661,11 +680,7 @@ export function getAssistantMessageFromError(
     if (advertised !== undefined) {
       recordObservedContextLimit(model, advertised)
     }
-    return createAssistantAPIErrorMessage({
-      content: PROMPT_TOO_LONG_ERROR_MESSAGE,
-      error: 'invalid_request',
-      errorDetails: error.message,
-    })
+    return createPromptTooLongErrorMessage(error.message)
   }
 
   // Non-Anthropic context-overflow shapes (OpenAI / Azure / DeepSeek / GLM /
@@ -677,11 +692,7 @@ export function getAssistantMessageFromError(
     if (overflow.limit !== undefined) {
       recordObservedContextLimit(model, overflow.limit)
     }
-    return createAssistantAPIErrorMessage({
-      content: PROMPT_TOO_LONG_ERROR_MESSAGE,
-      error: 'invalid_request',
-      errorDetails: overflow.detail,
-    })
+    return createPromptTooLongErrorMessage(overflow.detail)
   }
 
   // Check for PDF page limit errors

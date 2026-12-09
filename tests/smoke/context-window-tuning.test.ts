@@ -23,6 +23,7 @@ import {
 import {
   contextWindowSettingWarnings,
   openaiCompatWindowHint,
+  sanitizeContextWindowSettings,
 } from '../../src/utils/settings/validation'
 import { setSessionSettingsCache } from '../../src/utils/settings/settingsCache'
 
@@ -168,13 +169,20 @@ describe('G8: context-window setting semantics', () => {
     expect(warnings.length).toBe(0)
   })
 
-  test('non-numeric window values warn', () => {
-    const warnings = contextWindowSettingWarnings(
-      { modelContextWindows: { qwen3827: 'big' } },
-      'settings.json',
-    )
+  test('invalid entries are removed with a per-entry warning', () => {
+    const data = {
+      modelContextWindows: { qwen3827: 'big', good: 262_144 },
+    } as Record<string, unknown>
+    const warnings = sanitizeContextWindowSettings(data, 'settings.json')
     expect(warnings.length).toBe(1)
     expect(warnings[0]!.path).toBe('modelContextWindows.qwen3827')
+    expect(warnings[0]!.message).toContain('removed')
+    expect(
+      (data.modelContextWindows as Record<string, unknown>).qwen3827,
+    ).toBeUndefined()
+    expect((data.modelContextWindows as Record<string, unknown>).good).toBe(
+      262_144,
+    )
   })
 
   test('openai-compat hint fires when cap>200K without declarations', () => {
