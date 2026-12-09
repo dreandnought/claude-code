@@ -71,11 +71,52 @@ export const MANUAL_COMPACT_BUFFER_TOKENS = 3_000
 // far more tool payload (large reads/grep sweeps) than on a 128K one; a flat
 // 15K underestimates growth and lets the predictive check fire too late
 // (2026-12-07 real-machine run ate a server 400 this way).
+//
+// The tier table used to be a step function (15k / 60k / 90k), which put a
+// cliff at E = 200k: raising a declared window by ONE token (219999 → 220000)
+// moved the predictive compaction point down by ~45k tokens, and an observed
+// limit that crossed 200k downwards made growth jump the other way. The tiers
+// are now piecewise-linear between the same anchors, so the predictive point
+// moves by well under 1 token per token of window.
+//
+//   G(E) = 15000                                    E ≤ 200000
+//          15000 + (E − 200000) × 45000 / 40000      200000 < E < 240000
+//          60000 + (E − 240000) × 30000 / 160000     240000 ≤ E < 400000
+//          90000                                    E ≥ 400000
+//
+// Anchors preserved: 15k below 200k, 60k at the 260K-class effective window
+// (E = 240000), 90k from E = 400000 up.
+const GROWTH_BASE_TOKENS = 15_000
+const GROWTH_MID_TOKENS = 60_000
+const GROWTH_MAX_TOKENS = 90_000
+const GROWTH_BASE_ANCHOR = 200_000
+const GROWTH_MID_ANCHOR = 240_000
+const GROWTH_MAX_ANCHOR = 400_000
+
+export function estimateToolResultGrowth(effectiveWindow: number): number {
+  if (!Number.isFinite(effectiveWindow)) return GROWTH_BASE_TOKENS
+  if (effectiveWindow <= GROWTH_BASE_ANCHOR) return GROWTH_BASE_TOKENS
+  if (effectiveWindow < GROWTH_MID_ANCHOR) {
+    return Math.floor(
+      GROWTH_BASE_TOKENS +
+        ((effectiveWindow - GROWTH_BASE_ANCHOR) *
+          (GROWTH_MID_TOKENS - GROWTH_BASE_TOKENS)) /
+          (GROWTH_MID_ANCHOR - GROWTH_BASE_ANCHOR),
+    )
+  }
+  if (effectiveWindow < GROWTH_MAX_ANCHOR) {
+    return Math.floor(
+      GROWTH_MID_TOKENS +
+        ((effectiveWindow - GROWTH_MID_ANCHOR) *
+          (GROWTH_MAX_TOKENS - GROWTH_MID_TOKENS)) /
+          (GROWTH_MAX_ANCHOR - GROWTH_MID_ANCHOR),
+    )
+  }
+  return GROWTH_MAX_TOKENS
+}
+
 export function getToolResultGrowthEstimate(model: string): number {
-  const effectiveWindow = getEffectiveContextWindowSize(model)
-  if (effectiveWindow >= 400_000) return 90_000
-  if (effectiveWindow >= 200_000) return 60_000
-  return 15_000
+  return estimateToolResultGrowth(getEffectiveContextWindowSize(model))
 }
 
 /**
