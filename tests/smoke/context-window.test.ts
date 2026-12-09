@@ -159,10 +159,10 @@ describe('context window: output clamp', () => {
 
   test('clamps to window minus input minus safety buffer', () => {
     recordObservedContextLimit('smoke-clamp-tight', 65_536)
-    // 65536 - 60000 - 1024 = 4512
+    // 65536 - 60000 - ceil(65536 × 3%) = 3569
     expect(
       clampMaxOutputTokensToWindow('smoke-clamp-tight', 64_000, 60_000),
-    ).toBe(4_512)
+    ).toBe(3_569)
   })
 
   test('floor of 512 output tokens even when input already exceeds window', () => {

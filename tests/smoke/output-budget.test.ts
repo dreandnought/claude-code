@@ -15,7 +15,9 @@ import {
   formatBudgetStarvationMessage,
   getContextWindowForModel,
   getContextWindowSource,
+  getOutputSafetyBufferTokens,
   getRequestBudget,
+  getRequestBudgetForEstimate,
   MIN_USABLE_OUTPUT_TOKENS,
 } from '../../src/utils/context'
 import {
@@ -86,10 +88,12 @@ describe('output budget: starvation detection', () => {
     recordObservedContextLimit('smoke-budget-tight', 65_536)
     const budget = getRequestBudget(
       'smoke-budget-tight',
-      payloadOfTokens(60_000),
+      payloadOfTokens(57_000),
       16_384,
     )
-    expect(budget.maxOutput).toBe(4_512)
+    // 65_536 − 57_000 − ceil(65_536 × 3%) = 6_569
+    expect(budget.safetyBuffer).toBe(1_967)
+    expect(budget.maxOutput).toBe(6_569)
     expect(budget.windowLimited).toBe(true)
     expect(budget.starved).toBe(false)
   })
@@ -109,10 +113,10 @@ describe('output budget: starvation detection', () => {
 
   test('boundary at exactly the usable floor is not starved', () => {
     recordObservedContextLimit('smoke-budget-edge', 65_536)
-    // 65_536 - input - 1024 = 4_096  =>  input = 60_416 tokens
+    // 65_536 − input − 1_967 = 4_096  =>  input = 59_473 tokens
     const budget = getRequestBudget(
       'smoke-budget-edge',
-      payloadOfTokens(60_416),
+      payloadOfTokens(59_473),
       16_384,
     )
     expect(budget.maxOutput).toBe(MIN_USABLE_OUTPUT_TOKENS)
@@ -138,6 +142,111 @@ describe('output budget: starvation detection', () => {
       clampMaxOutputTokensToWindow('smoke-budget-agree', 16_384, 60_000),
     )
     expect(budget.window).toBe(getContextWindowForModel('smoke-budget-agree'))
+  })
+})
+
+describe('output budget: adaptive safety buffer', () => {
+  test('declared windows get 3% headroom, small windows keep the 1024 floor', () => {
+    setSessionSettingsCache({
+      settings: {
+        modelContextWindows: {
+          'smoke-buffer-200k': 200_000,
+          'smoke-buffer-260k': 260_000,
+          'smoke-buffer-20k': 20_000,
+        },
+      } as never,
+      errors: [],
+    })
+    expect(getRequestBudget('smoke-buffer-200k', '', 32_000).safetyBuffer).toBe(
+      6_000,
+    )
+    expect(getRequestBudget('smoke-buffer-260k', '', 32_000).safetyBuffer).toBe(
+      7_800,
+    )
+    expect(getRequestBudget('smoke-buffer-20k', '', 32_000).safetyBuffer).toBe(
+      1_024,
+    )
+  })
+
+  test('official capability table and default window keep the 1024 buffer', () => {
+    expect(
+      getRequestBudget('smoke-buffer-default', '', 32_000).safetyBuffer,
+    ).toBe(1_024)
+    expect(
+      getRequestBudget('smoke-buffer-1m[1m]', '', 32_000).safetyBuffer,
+    ).toBe(1_024)
+  })
+
+  test('settings-cap is a local ceiling and adds no headroom', () => {
+    setSessionSettingsCache({
+      settings: {
+        modelContextWindows: { 'smoke-buffer-capped': 260_000 },
+        maxContextTokens: 100_000,
+      } as never,
+      errors: [],
+    })
+    const budget = getRequestBudget('smoke-buffer-capped', '', 32_000)
+    expect(budget.windowSource).toBe('settings-cap')
+    expect(budget.safetyBuffer).toBe(1_024)
+  })
+
+  test('underestimated payloads still satisfy prompt + max_tokens <= window', () => {
+    setSessionSettingsCache({
+      settings: {
+        modelContextWindows: { 'smoke-buffer-real': 200_000 },
+      } as never,
+      errors: [],
+    })
+    const window = 200_000
+    // auto-compact threshold for this window: W − 33_000
+    const estimatedInput = window - 33_000
+    const budget = getRequestBudgetForEstimate(
+      'smoke-buffer-real',
+      estimatedInput,
+      32_000,
+    )
+    for (const underestimate of [
+      1_025,
+      Math.ceil(window * 0.02),
+      Math.ceil(window * 0.03),
+    ]) {
+      const realPrompt = estimatedInput + underestimate
+      expect(realPrompt + budget.maxOutput).toBeLessThanOrEqual(window)
+    }
+    // The fixed 1024 buffer would have let the 2% case through.
+    expect(estimatedInput + Math.ceil(window * 0.02) + 32_000).toBeGreaterThan(
+      window,
+    )
+  })
+
+  test('availableOutput and maxOutput share one buffer; starved flips by 1 token', () => {
+    setSessionSettingsCache({
+      settings: {
+        modelContextWindows: { 'smoke-buffer-edge': 200_000 },
+      } as never,
+      errors: [],
+    })
+    const window = 200_000
+    const buffer = getOutputSafetyBufferTokens(window, 'model-map')
+    const boundary = window - buffer - MIN_USABLE_OUTPUT_TOKENS
+
+    const atBoundary = getRequestBudgetForEstimate(
+      'smoke-buffer-edge',
+      boundary,
+      32_000,
+    )
+    expect(atBoundary.availableOutput).toBe(MIN_USABLE_OUTPUT_TOKENS)
+    expect(atBoundary.maxOutput).toBe(MIN_USABLE_OUTPUT_TOKENS)
+    expect(atBoundary.starved).toBe(false)
+
+    const pastBoundary = getRequestBudgetForEstimate(
+      'smoke-buffer-edge',
+      boundary + 1,
+      32_000,
+    )
+    expect(pastBoundary.availableOutput).toBe(MIN_USABLE_OUTPUT_TOKENS - 1)
+    expect(pastBoundary.maxOutput).toBe(MIN_USABLE_OUTPUT_TOKENS - 1)
+    expect(pastBoundary.starved).toBe(true)
   })
 })
 

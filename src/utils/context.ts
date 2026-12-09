@@ -34,6 +34,14 @@ export const MIN_USABLE_OUTPUT_TOKENS = 4_096
 // server never sees input + max_tokens sitting exactly on the limit.
 const OUTPUT_SAFETY_BUFFER_TOKENS = 1_024
 
+// Declared / learned windows (modelContextWindows, CLAUDE_CODE_MAX_CONTEXT_TOKENS,
+// observed) describe an endpoint whose tokenizer we cannot see, so the local
+// estimate can be off by well more than 1024 tokens on a 200-260k window
+// (1024 ≈ 0.4-0.5%). Those sources get 3% of the window instead. The official
+// capability table and the 200k default keep the fixed 1024. `settings-cap`
+// is a local ceiling rather than an endpoint claim, so it adds nothing.
+const OUTPUT_SAFETY_BUFFER_RATIO = 0.03
+
 // Hard API floor: max_tokens must stay positive.
 const MIN_OUTPUT_TOKENS_FLOOR = 512
 
@@ -205,6 +213,28 @@ export function estimateTokensFromPayload(payload: unknown): number {
 }
 
 /**
+ * Headroom kept between the local input estimate and the window when sizing
+ * `max_tokens`. Computed once per budget and reused by the clamp, the
+ * available-output figure and the starvation check, so the three can never
+ * disagree about the same payload.
+ */
+export function getOutputSafetyBufferTokens(
+  window: number,
+  source: ContextWindowSource,
+): number {
+  if (source !== 'model-map' && source !== 'observed' && source !== 'env') {
+    return OUTPUT_SAFETY_BUFFER_TOKENS
+  }
+  if (!Number.isFinite(window) || window <= 0) {
+    return OUTPUT_SAFETY_BUFFER_TOKENS
+  }
+  return Math.max(
+    OUTPUT_SAFETY_BUFFER_TOKENS,
+    Math.ceil(window * OUTPUT_SAFETY_BUFFER_RATIO),
+  )
+}
+
+/**
  * Clamp an output-token budget so that `input + max_tokens` cannot exceed the
  * model's effective context window. This is the main defense against
  * "input length and max_tokens exceed context limit" / "maximum context length
@@ -215,9 +245,10 @@ function clampOutputToWindow(
   window: number,
   requestedOutput: number,
   estimatedInputTokens: number,
+  safetyBufferTokens: number,
 ): number {
   if (!Number.isFinite(window) || window <= 0) return requestedOutput
-  const available = window - estimatedInputTokens - OUTPUT_SAFETY_BUFFER_TOKENS
+  const available = window - estimatedInputTokens - safetyBufferTokens
   if (available >= requestedOutput) return requestedOutput
   return Math.max(MIN_OUTPUT_TOKENS_FLOOR, Math.floor(available))
 }
@@ -226,11 +257,14 @@ export function clampMaxOutputTokensToWindow(
   model: string,
   configuredMaxTokens: number,
   estimatedInputTokens: number,
+  betas?: string[],
 ): number {
+  const { window, source } = resolveContextWindow(model, betas)
   return clampOutputToWindow(
-    resolveContextWindow(model).window,
+    window,
     configuredMaxTokens,
     estimatedInputTokens,
+    getOutputSafetyBufferTokens(window, source),
   )
 }
 
@@ -245,6 +279,8 @@ export type RequestBudget = {
   /** Effective window after modelContextWindows / observed / maxContextTokens. */
   window: number
   windowSource: ContextWindowSource
+  /** Headroom kept inside the window for this source (see getOutputSafetyBufferTokens). */
+  safetyBuffer: number
   /** Payload estimate used for the clamp (same estimator as the request). */
   estimatedInput: number
   /** Output ceiling the caller asked for (env, override, or model default). */
@@ -259,21 +295,30 @@ export type RequestBudget = {
   starved: boolean
 }
 
-export function getRequestBudget(
+/**
+ * Budget for a payload whose token estimate is already known. `/context` and
+ * any caller that has its own estimate must go through here instead of
+ * re-estimating, so the panel and the request agree on the same numbers.
+ */
+export function getRequestBudgetForEstimate(
   model: string,
-  payload: unknown,
+  estimatedInput: number,
   requestedOutput: number,
   betas?: string[],
 ): RequestBudget {
   const { window, source } = resolveContextWindow(model, betas)
-  const estimatedInput = estimateTokensFromPayload(payload)
-  const availableOutput = Math.floor(
-    window - estimatedInput - OUTPUT_SAFETY_BUFFER_TOKENS,
+  const safetyBuffer = getOutputSafetyBufferTokens(window, source)
+  const availableOutput = Math.floor(window - estimatedInput - safetyBuffer)
+  const maxOutput = clampOutputToWindow(
+    window,
+    requestedOutput,
+    estimatedInput,
+    safetyBuffer,
   )
-  const maxOutput = clampOutputToWindow(window, requestedOutput, estimatedInput)
   return {
     window,
     windowSource: source,
+    safetyBuffer,
     estimatedInput,
     requestedOutput,
     maxOutput,
@@ -281,6 +326,20 @@ export function getRequestBudget(
     windowLimited: maxOutput < requestedOutput,
     starved: maxOutput < Math.min(MIN_USABLE_OUTPUT_TOKENS, requestedOutput),
   }
+}
+
+export function getRequestBudget(
+  model: string,
+  payload: unknown,
+  requestedOutput: number,
+  betas?: string[],
+): RequestBudget {
+  return getRequestBudgetForEstimate(
+    model,
+    estimateTokensFromPayload(payload),
+    requestedOutput,
+    betas,
+  )
 }
 
 /**
