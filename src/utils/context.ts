@@ -2,6 +2,10 @@
 import { CONTEXT_1M_BETA_HEADER } from '../constants/betas.js'
 import { getGlobalConfig } from './config.js'
 import { getObservedContextLimit } from './contextLimitOverride.js'
+import {
+  hasDeclaredWindowAtLeast,
+  isSelfHostedAnthropicEndpoint,
+} from './model/endpointGates.js'
 // Side-effect import: installs the settings-aware endpoint resolver and the
 // disk store behind the observed-limit table.
 import './contextLimitRuntime.js'
@@ -60,6 +64,8 @@ const MAX_OUTPUT_TOKENS_UPPER_LIMIT = 64_000
 // import cycle.
 export const CAPPED_DEFAULT_MAX_TOKENS = 8_000
 export const ESCALATED_MAX_TOKENS = 64_000
+/** Window size that marks a model as 1M-class. */
+const ONE_MILLION_TOKENS = 1_000_000
 
 /**
  * Check if 1M context is disabled via environment variable.
@@ -73,12 +79,27 @@ export function has1mContext(model: string): boolean {
   if (is1mContextDisabled()) {
     return false
   }
+  // A `[1m]` suffix is an Anthropic naming convention. On a self-hosted
+  // endpoint it says nothing about the served model's window, so it only
+  // counts when the deployment actually declared a 1M-class window.
+  if (
+    isSelfHostedAnthropicEndpoint() &&
+    !hasDeclaredWindowAtLeast(model, ONE_MILLION_TOKENS)
+  ) {
+    return false
+  }
   return /\[1m\]/i.test(model)
 }
 
 // @[MODEL LAUNCH]: Update this pattern if the new model supports 1M context
 export function modelSupports1M(model: string): boolean {
   if (is1mContextDisabled()) {
+    return false
+  }
+  if (
+    isSelfHostedAnthropicEndpoint() &&
+    !hasDeclaredWindowAtLeast(model, ONE_MILLION_TOKENS)
+  ) {
     return false
   }
   const canonical = getCanonicalName(model)

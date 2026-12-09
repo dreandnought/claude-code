@@ -30,6 +30,7 @@ import {
 } from '../../src/services/compact/compact'
 import { MAX_TOOL_RESULTS_PER_MESSAGE_TOKENS } from '../../src/constants/toolLimits'
 import { CONTEXT_1M_BETA_HEADER } from '../../src/constants/betas'
+import { setSdkBetas } from '../../src/bootstrap/state'
 import { getPerMessageBudgetLimitTokens } from '../../src/utils/toolResultStorage'
 import {
   clearObservedContextLimits,
@@ -153,20 +154,43 @@ describe('compact input budget', () => {
 
   // 回归：compact 必须与 autoCompact/其余调用点一样按实际 betas 取窗口。
   // 1M beta 会话曾因这里漏传 betas 按 200k 裁输入，摘要被过度截断。
-  test('1M beta window is honored instead of falling back to 200k', () => {
-    const withBeta = getCompactInputBudgetTokens(
-      'claude-sonnet-4-6',
-      MIN_COMPACT_SUMMARY_TOKENS,
-      [CONTEXT_1M_BETA_HEADER],
-    )
-    expect(withBeta).toBe(1_000_000 - 1_024 - MIN_COMPACT_SUMMARY_TOKENS)
+  test('omitted options use the session SDK betas', () => {
+    setSdkBetas([CONTEXT_1M_BETA_HEADER])
+    try {
+      expect(getCompactInputBudgetTokens('claude-sonnet-4-6')).toBe(
+        1_000_000 - 1_024 - MIN_COMPACT_SUMMARY_TOKENS,
+      )
+    } finally {
+      setSdkBetas(undefined as never)
+    }
+  })
 
-    const withoutBeta = getCompactInputBudgetTokens(
-      'claude-sonnet-4-6',
-      MIN_COMPACT_SUMMARY_TOKENS,
-      undefined,
-    )
-    expect(withoutBeta).toBe(200_000 - 1_024 - MIN_COMPACT_SUMMARY_TOKENS)
+  test('explicit null / empty array mean "no betas"', () => {
+    setSdkBetas([CONTEXT_1M_BETA_HEADER])
+    try {
+      expect(
+        getCompactInputBudgetTokens('claude-sonnet-4-6', undefined, {
+          betas: null,
+        }),
+      ).toBe(200_000 - 1_024 - MIN_COMPACT_SUMMARY_TOKENS)
+      expect(
+        getCompactInputBudgetTokens('claude-sonnet-4-6', undefined, {
+          betas: [],
+        }),
+      ).toBe(200_000 - 1_024 - MIN_COMPACT_SUMMARY_TOKENS)
+    } finally {
+      setSdkBetas(undefined as never)
+    }
+  })
+
+  test('explicit betas are honored', () => {
+    expect(
+      getCompactInputBudgetTokens(
+        'claude-sonnet-4-6',
+        MIN_COMPACT_SUMMARY_TOKENS,
+        { betas: [CONTEXT_1M_BETA_HEADER] },
+      ),
+    ).toBe(1_000_000 - 1_024 - MIN_COMPACT_SUMMARY_TOKENS)
   })
 })
 

@@ -1,5 +1,6 @@
 import memoize from 'lodash-es/memoize.js'
 import { getAPIProvider } from './providers.js'
+import { isSelfHostedAnthropicEndpoint } from './endpointGates.js'
 
 export type ModelCapabilityOverride =
   | 'effort'
@@ -45,7 +46,10 @@ const OPENAI_TIERS = [
  */
 export const get3PModelCapabilityOverride = memoize(
   (model: string, capability: ModelCapabilityOverride): boolean | undefined => {
-    if (getAPIProvider() === 'firstParty') {
+    // A self-hosted Anthropic-compatible endpoint is a third-party endpoint
+    // wearing the firstParty provider label, and it is the only place an
+    // operator can declare what the deployed model actually supports.
+    if (getAPIProvider() === 'firstParty' && !isSelfHostedAnthropicEndpoint()) {
       return undefined
     }
     const m = model.toLowerCase()

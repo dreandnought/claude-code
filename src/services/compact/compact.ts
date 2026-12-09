@@ -412,12 +412,19 @@ export function truncateHeadToTokenBudget(
 /**
  * Input budget that leaves the summarizer at least `minSummaryTokens` of
  * output room inside the effective window.
+ *
+ * The third parameter is an options object on purpose: omitting it means "use
+ * the session's SDK betas", while `{ betas: null }` / `{ betas: [] }` means
+ * "no betas" explicitly. Passing a bare `undefined` used to mean both, which
+ * is how a 1M-beta session silently compacted against a 200k window.
  */
 export function getCompactInputBudgetTokens(
   model: string,
   minSummaryTokens: number = MIN_COMPACT_SUMMARY_TOKENS,
-  betas: string[] | undefined = getSdkBetas(),
+  options?: { betas?: string[] | null },
 ): number {
+  const betas =
+    options === undefined ? getSdkBetas() : (options.betas ?? undefined)
   return (
     getContextWindowForModel(model, betas) -
     COMPACT_INPUT_SAFETY_BUFFER_TOKENS -

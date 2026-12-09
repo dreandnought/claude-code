@@ -26,6 +26,7 @@ import { has1mContext } from './context.js'
 import { isEnvTruthy } from './envUtils.js'
 import { getCanonicalName } from './model/model.js'
 import { get3PModelCapabilityOverride } from './model/modelSupportOverrides.js'
+import { isSelfHostedAnthropicEndpoint } from './model/endpointGates.js'
 import {
   getAPIProvider,
   isFirstPartyAnthropicBaseUrl,
@@ -222,8 +223,15 @@ export const getAllModelBetas = memoize((model: string): string[] => {
   if (has1mContext(model)) {
     betaHeaders.push(CONTEXT_1M_BETA_HEADER)
   }
+  // Self-hosted endpoints: an alias or an experiment toggle says nothing about
+  // the served model, so interleaved thinking is only claimed when a
+  // capability override explicitly declares it.
+  const interleavedAllowed =
+    !isSelfHostedAnthropicEndpoint() ||
+    get3PModelCapabilityOverride(model, 'interleaved_thinking') === true
   if (
     !isEnvTruthy(process.env.DISABLE_INTERLEAVED_THINKING) &&
+    interleavedAllowed &&
     modelSupportsISP(model)
   ) {
     betaHeaders.push(INTERLEAVED_THINKING_BETA_HEADER)

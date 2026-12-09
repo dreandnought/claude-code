@@ -5,6 +5,10 @@ import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growt
 import { getCanonicalName } from './model/model.js'
 import { get3PModelCapabilityOverride } from './model/modelSupportOverrides.js'
 import { getAPIProvider } from './model/providers.js'
+import {
+  hasExplicitThinkingOptIn,
+  isSelfHostedAnthropicEndpoint,
+} from './model/endpointGates.js'
 import { getSettingsWithErrors } from './settings/settings.js'
 import { resolveAntModel } from './model/antModels.js'
 
@@ -93,6 +97,13 @@ export function modelSupportsThinking(model: string): boolean {
   if (supported3P !== undefined) {
     return supported3P
   }
+  // A self-hosted Anthropic-compatible endpoint serves whatever model the
+  // operator deployed; a Claude alias proves nothing. Thinking requires an
+  // explicit opt-in (capability override above, MAX_THINKING_TOKENS, or
+  // alwaysThinkingEnabled).
+  if (isSelfHostedAnthropicEndpoint()) {
+    return hasExplicitThinkingOptIn()
+  }
   if (process.env.USER_TYPE === 'ant') {
     if (resolveAntModel(model.toLowerCase())) {
       return true
@@ -115,6 +126,11 @@ export function modelSupportsAdaptiveThinking(model: string): boolean {
   const supported3P = get3PModelCapabilityOverride(model, 'adaptive_thinking')
   if (supported3P !== undefined) {
     return supported3P
+  }
+  // Adaptive thinking is an Anthropic training property. On a self-hosted
+  // endpoint only an explicit capability override may claim it.
+  if (isSelfHostedAnthropicEndpoint()) {
+    return false
   }
   const canonical = getCanonicalName(model)
   // Supported by a subset of Claude 4 models

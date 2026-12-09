@@ -46,6 +46,12 @@ Precedence: settings / observed-limit → env → `[1m]` suffix → ChatGPT tabl
 capabilities API → 1M betas → 200k default, then `maxContextTokens` clamps the
 result.
 
+Invalid `modelContextWindows` entries (non-numeric, non-finite, or outside
+`4096 … 10000000`) are **removed** when settings load, each with a warning that
+names the offending key. A `modelContextWindows` value that is not a plain
+object is dropped wholesale. Valid entries are kept, so one typo never silently
+disables the whole table.
+
 ## What follows the window automatically
 
 | Mechanism | Source |
@@ -58,11 +64,33 @@ result.
 | status line percentage | `calculateContextPercentages` |
 | cost tracker / ACP `usage_update` | `cost-tracker.ts` |
 | attachment & skill budgets | `attachments.ts` |
-| **request `max_tokens`** | clamped to `window − estimatedInput − 1k` |
+| **request `max_tokens`** | clamped to `window − estimatedInput − safetyBuffer` |
 
 Not affected (and intentionally so): micro-compaction (count-of-tool-calls
 based), snip/session-memory compaction, reactive compaction (error driven), tool
 output truncation (absolute character caps).
+
+## Output safety buffer
+
+`safetyBuffer` is computed **once** per request budget and reused by the
+`max_tokens` clamp, the available-output figure and the starvation check, so the
+three can never disagree about the same payload.
+
+```text
+safetyBuffer = max(1024, ceil(window × 3%))   for model-map / observed / env windows
+             = 1024                            for the capability table, the 200k
+                                               default, and settings-cap
+availableOutput = window − estimatedInput − safetyBuffer
+```
+
+`settings-cap` (`maxContextTokens`) is a local lower bound only — it never
+widens the margin. The adaptive buffer does **not** change `E`, the auto-compact
+threshold, the blocking limit or the predictive compaction point; it only sizes
+`max_tokens` and decides when a turn is refused before dispatch.
+
+The starvation line is therefore no longer a fixed `W − 5120`: it falls out of
+`requestedOutput`, the minimum usable output floor and `safetyBuffer`. Both the
+request path and the `/context` panel read it from the same `RequestBudget`.
 
 ## Safety margin
 
@@ -73,21 +101,47 @@ content), and providers count slightly differently. Leave 5–8k of headroom:
 { "modelContextWindows": { "qwen3-coder": 131072 }, "maxContextTokens": 124000 }
 ```
 
+`maxContextTokens` is a deliberate, explicit margin. The adaptive
+`safetyBuffer` above is a separate, automatic margin applied only when sizing
+`max_tokens` for a declared / observed / env window.
+
 ## Self-calibration
 
 When a provider does reject a request for being too large, the error text is
 parsed for the advertised limit ("maximum context length is 131072 tokens",
-"Range of input length should be [1, 129024]", `prompt is too long: N > M`, ...).
-The limit is remembered per model and applied to the **next** turn, so the same
-overflow does not repeat. With `REACTIVE_COMPACT` enabled in the build, the turn
-also auto-compacts once and retries instead of surfacing the raw API error.
+"maximum model length of 262144", "Range of input length should be
+[1, 129024]", `prompt is too long: N > M`, ...). The limit is remembered and
+applied to the **next** turn, so the same overflow does not repeat. With
+`REACTIVE_COMPACT` enabled in the build, the turn also auto-compacts once and
+retries instead of surfacing the raw API error.
+
+### Scope and persistence
+
+A learned limit is keyed by **endpoint + model**, not by model alone: two vLLM
+instances serving the same model id with different `max_model_len` (220000 and
+262144, say) must not poison each other. The endpoint is resolved from the
+session's `modelType` / `CLAUDE_CODE_USE_*` env vars, and the table is persisted
+per project to `context-limits.json` in the cache dir (temp file + rename, so a
+crash never leaves a half-written file). Corrupted or out-of-range rows
+(`< 4096` or `> 20000000`) are dropped on read, and a scope is hydrated from
+disk only when it is actually read.
+
+- `/context clear-observed` — forget the current model's limit for the current
+  endpoint (memory + project cache).
+- `/context clear-observed --all` — forget every learned limit.
+- `CLAUDE_CODE_PERSIST_CONTEXT_LIMITS=0` — keep learning in memory only.
+
+A bare `413` with no advertised limit cannot be parsed, so it is classified as
+`request_body` and applied as a **provisional** downscale instead: the window
+drops to 80 % (never below 4096) for the rest of the turn and is reset at the
+start of the next turn.
 
 ### Channel coverage (2026-12 real-machine)
 
 Both provider channels learn from a real overflow. The **Anthropic path**
-(`services/api/claude.ts` → `getAssistantMessageFromError`) already wired
+(`services/api/claude.ts` → `getAssistantMessageFromError`) wires
 `detectContextOverflowError` + `recordObservedContextLimit`; the **OpenAI path**
-(`services/api/openai/index.ts`) now does the same in its catch block via
+(`services/api/openai/index.ts`) does the same in its catch block via
 `learnContextOverflowFromError`, so an OpenAI-compatible endpoint that returns
 `400 maximum context length is 262144` no longer re-eats the same 400 on every
 subsequent turn.
@@ -100,6 +154,24 @@ through both channels:
 | anthropic `/v1/messages`, `modelContextWindows=300000` | raw 400 → observed=262144 → auto-compact boundary persisted → next turn answered |
 | openai `/v1/chat/completions`, same config | raw 400 → `learned limit 262144` → boundary persisted → next turn recalled doc facts verbatim |
 
+### Long-context dispatch budget
+
+A long prompt is expensive to retry, and a self-hosted endpoint can hold a
+request in its queue for minutes. Requests whose estimated input reaches
+`100000` tokens therefore get a **bounded dispatch budget** of 3 attempts per
+turn; exhausting it raises a dedicated error instead of looping. Timeouts follow
+the endpoint class:
+
+| | self-hosted | official | remote |
+|---|---:|---:|---:|
+| non-streaming fallback | 600000 ms | 300000 ms | 120000 ms |
+| stream idle watchdog | 600000 ms | 90000 ms | — |
+
+`API_TIMEOUT_MS` still wins when set. Self-hosted endpoints also normalize a
+`length` stop reason to `max_tokens`, because vLLM reports truncation that way
+and the official `max_tokens` handling (escalation, summary-truncation
+recovery) keys off it.
+
 ### Compaction after a starved turn
 
 A turn can be refused **before dispatch** when the estimate exceeds the window
@@ -109,7 +181,8 @@ boundary/summary never reached the transcript or the caller's in-memory history.
 Every later turn then re-estimated the full pre-compact context and starved
 forever — a deadlock that only shows up on real endpoints small enough to clamp
 the window. Both paths now `yield` the post-compact messages exactly like the
-pre-send autocompact and the reactive 413 path.
+pre-send autocompact and the reactive 413 path, through one shared
+`commitCompaction`.
 
 ### Summary purity
 
@@ -119,20 +192,82 @@ when it sits at the head of the summary and only up to an explicit `</think>`
 or the first structural marker (`<analysis>`, `<summary>`, `Summary:`);
 ordinary summaries are untouched.
 
-## Worked numbers (131072 model)
+## Worked numbers
+
+All numbers below assume `min(maxOutput, 20000)` reserved for output, a 13000
+auto-compact buffer below `E = 400000`, and the piecewise-linear growth
+function — they change if the model's output ceiling or the slot cap changes.
+
+### 131072 model, default output 32k
 
 | Quantity | Value |
 |---|---|
-| effective window | 131072 − 20000 = 111072 |
+| effective window `E` | 131072 − 20000 = 111072 |
 | auto-compact threshold | 111072 − 13000 = 98072 (≈75 % of the window) |
 | warning / error | 78072 |
-| blocking limit | 108072 |
-| predictive compact | 111072 − 35000 = 76072 |
+| blocking limit | 111072 − 3000 = 108072 |
+| growth `G(E)` | 15000 (E ≤ 200000) |
+| predictive compact `P` | 111072 − 20000 − 15000 = 76072 |
 
-For a 262144-window model the same formulas give effective window 242144
-(buffer 20000), auto-compact threshold 229144 (buffer 13000), and — since
-effective window ≥ 200000 — a **60k** single-turn growth estimate, so the
-predictive pre-compact point is 242144 − maxOutput − 60000.
+### Single-turn growth function
+
+```text
+G(E) = 15000                                     E ≤ 200000
+       15000 + (E − 200000) × 45000 / 40000      200000 < E < 240000
+       60000 + (E − 240000) × 30000 / 160000     240000 ≤ E < 400000
+       90000                                     E ≥ 400000
+```
+
+`estimateMaxTurnGrowth = min(maxOutput, 20000) + G(E)` and the predictive
+compaction point is `P = E − estimateMaxTurnGrowth`. The function is continuous:
+raising a declared window by one token moves `P` by at most 2 tokens, so an
+observed limit crossing 200k downwards no longer makes the growth estimate jump.
+
+### 262144 model — slot cap off (default output 32k)
+
+| Quantity | Value |
+|---|---|
+| effective window `E` | 262144 − 20000 = 242144 |
+| growth `G(E)` | 60000 + 2144 × 30000 / 160000 = 60402 |
+| predictive point `P` | 242144 − 20000 − 60402 = 161742 |
+| auto-compact threshold | 242144 − 13000 = 229144 |
+
+### 262144 model — slot cap on (`tengu_otk_slot_v1`, output 8k)
+
+| Quantity | Value |
+|---|---|
+| effective window `E` | 262144 − 8000 = 254144 |
+| growth `G(E)` | 60000 + 14144 × 30000 / 160000 = 62652 |
+| predictive point `P` | 254144 − 8000 − 62652 = 183492 |
+| auto-compact threshold | 254144 − 13000 = 241144 |
+
+The slot cap (`CAPPED_DEFAULT_MAX_TOKENS = 8000`, growthbook
+`tengu_otk_slot_v1`, default **off** for third-party providers) is applied
+before `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, so the env var still wins. It raises `E`
+and therefore raises both the predictive point and the auto-compact threshold —
+which is why every published number has to state its slot-cap premise.
+
+## Queue display and the metrics probe
+
+The vLLM queue line only ever runs for foreground requests against a
+private/loopback OpenAI-compatible `baseUrl`. It can be turned off entirely with
+`queueDisplay: "off"` in settings, and it can be told that the deployment does
+not expose `/metrics`:
+
+```json
+{
+  "queueDisplay": "vllm",
+  "vllmQueueHints": { "metricsProbe": false }
+}
+```
+
+With `metricsProbe: false` **no** `/metrics` request is ever sent (the endpoint
+may be started with `--disable-log-stats`), and the queue line shows an explicit
+`queue display unavailable (metrics probe off)` instead of silently disappearing.
+Probe failures are also classified: a 404 or a missing `vllm:*` metric family is
+an authoritative "unsupported" and stops polling until the backoff window
+expires, while a timeout, connection failure or 5xx only marks the endpoint
+`degraded` — it keeps probing and simply stays silent.
 
 ## Single-file binaries
 
