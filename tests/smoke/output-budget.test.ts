@@ -307,7 +307,7 @@ describe('output budget: dual deployment (240k / 262k)', () => {
 })
 
 describe('output budget: message text', () => {
-  test('starvation message names the knobs that actually work', () => {
+  test('observed source points at compact / clear-observed, not at a cap', () => {
     recordObservedContextLimit('smoke-budget-text', 240_000)
     const budget = getRequestBudget(
       'smoke-budget-text',
@@ -317,10 +317,67 @@ describe('output budget: message text', () => {
     expect(budget.starved).toBe(true)
     const text = formatBudgetStarvationMessage(budget)
     expect(text).toContain('240000')
+    expect(text).toContain('smoke-budget-text')
+    expect(text).toContain('observed')
     expect(text).toContain('/compact')
-    expect(text).toContain('maxContextTokens')
-    // The env var cannot help: the clamp runs after it.
-    expect(text).not.toContain('CLAUDE_CODE_MAX_OUTPUT_TOKENS')
+    expect(text).toContain('/context clear-observed')
+    // A learned window cannot be enlarged by a local cap.
+    expect(text).not.toContain('raise maxContextTokens')
+  })
+
+  test('default 200K source names both ways to declare a real window', () => {
+    const budget = getRequestBudget(
+      'smoke-budget-default-text',
+      payloadOfTokens(199_000),
+      16_384,
+    )
+    expect(budget.windowSource).toBe('default')
+    expect(budget.starved).toBe(true)
+    const text = formatBudgetStarvationMessage(budget)
+    expect(text).toContain('modelContextWindows')
+    expect(text).toContain('CLAUDE_CODE_MAX_CONTEXT_TOKENS')
+    expect(text).toContain('smoke-budget-default-text')
+    // Raising the local cap alone cannot change a default window.
+    expect(text).not.toContain('raise maxContextTokens in settings.json')
+  })
+
+  test('settings-cap source explains the cap cannot exceed the declared window', () => {
+    setSessionSettingsCache({
+      settings: {
+        modelContextWindows: { 'smoke-budget-capped-text': 260_000 },
+        maxContextTokens: 200_000,
+      } as never,
+      errors: [],
+    })
+    const budget = getRequestBudget(
+      'smoke-budget-capped-text',
+      payloadOfTokens(199_000),
+      16_384,
+    )
+    expect(budget.windowSource).toBe('settings-cap')
+    expect(budget.starved).toBe(true)
+    const text = formatBudgetStarvationMessage(budget)
+    expect(text).toContain('settings-cap')
+    expect(text).toContain('modelContextWindows')
+    expect(text).toContain('/compact')
+  })
+
+  test('declaring the real 260K window restores the budget', () => {
+    setSessionSettingsCache({ settings: {}, errors: [] } as never)
+    const payload = payloadOfTokens(199_000)
+    const refused = getRequestBudget('smoke-budget-restore', payload, 16_384)
+    expect(refused.starved).toBe(true)
+
+    setSessionSettingsCache({
+      settings: {
+        modelContextWindows: { 'smoke-budget-restore': 260_000 },
+      } as never,
+      errors: [],
+    })
+    const restored = getRequestBudget('smoke-budget-restore', payload, 16_384)
+    expect(restored.window).toBe(260_000)
+    expect(restored.starved).toBe(false)
+    expect(restored.maxOutput).toBe(16_384)
   })
 })
 

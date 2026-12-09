@@ -107,6 +107,9 @@ export function ContextVisualization({ data }: Props): React.ReactNode {
     percentage,
     windowSource,
     outputBudgetTokens,
+    requestedOutputTokens,
+    safetyBufferTokens,
+    budgetStarved,
     gridRows,
     model,
     memoryFiles,
@@ -180,7 +183,17 @@ export function ContextVisualization({ data }: Props): React.ReactNode {
             <Text dimColor>Auto-compact at: {formatTokens(autoCompactThreshold)} tokens</Text>
           )}
           {outputBudgetTokens !== undefined && (
-            <Text dimColor>Output budget this turn: {formatTokens(outputBudgetTokens)} tokens</Text>
+            <Text dimColor>
+              Output budget this turn: {formatTokens(outputBudgetTokens)} tokens
+              {requestedOutputTokens !== undefined
+                ? ` (requested ${formatTokens(requestedOutputTokens)}, headroom ${formatTokens(safetyBufferTokens ?? 0)})`
+                : ''}
+            </Text>
+          )}
+          {budgetStarved && (
+            <Text color="error">
+              Request would be refused: no usable output budget left. Run /compact or start a new session.
+            </Text>
           )}
           <CollapseStatus />
           {cacheHitRate !== undefined && cacheThreshold !== undefined && (

@@ -50,11 +50,11 @@ import type {
 import { toolToAPISchema } from './api.js'
 import { filterInjectedMemoryFiles, getMemoryFiles } from './claudemd.js'
 import {
-  clampMaxOutputTokensToWindow,
   getContextWindowForModel,
-  getContextWindowSource,
   getModelMaxOutputTokens,
+  getRequestBudgetForEstimate,
   type ContextWindowSource,
+  type RequestBudget,
 } from './context.js'
 import { getCwd } from './cwd.js'
 import { logForDebugging } from './debug.js'
@@ -68,6 +68,10 @@ import { jsonStringify } from './slowOperations.js'
 import { buildEffectiveSystemPrompt } from './systemPrompt.js'
 import type { Theme } from './theme.js'
 import { getCurrentUsage } from './tokens.js'
+import { getAPIProvider } from './model/providers.js'
+import { getMaxOutputTokensForModel } from '../services/api/claude.js'
+import { resolveOpenAIMaxTokens } from '../services/api/openai/requestBody.js'
+import { resolveOpenAIModel } from '@ant/model-provider'
 
 const RESERVED_CATEGORY_NAME = 'Autocompact buffer'
 const MANUAL_COMPACT_BUFFER_NAME = 'Compact buffer'
@@ -204,6 +208,14 @@ export interface ContextData {
   readonly windowSource?: ContextWindowSource
   /** G9: output tokens this turn can actually use after the window clamp. */
   readonly outputBudgetTokens?: number
+  /** P2-1: model the request budget was resolved for (upstream model on openai). */
+  readonly budgetModel?: string
+  /** P2-1: output ceiling the caller asked for, before the window clamp. */
+  readonly requestedOutputTokens?: number
+  /** P2-1: headroom kept inside the window (shared with the request path). */
+  readonly safetyBufferTokens?: number
+  /** P2-1: the budget cannot produce a usable answer; the request is refused. */
+  readonly budgetStarved?: boolean
   readonly gridRows: GridSquare[][]
   readonly model: string
   readonly memoryFiles: MemoryFile[]
@@ -948,6 +960,43 @@ async function approximateMessageTokens(
   return breakdown
 }
 
+/**
+ * P2-1: the budget `/context` displays, resolved exactly like the request
+ * path resolves it — same model key (the upstream model on the openai
+ * channel), same requested-output resolution per channel, same betas, same
+ * safety buffer and the same starvation verdict.
+ *
+ * Exported so the panel and the request can be compared against each other in
+ * tests instead of only by inspection.
+ */
+export function resolvePanelRequestBudget(
+  runtimeModel: string,
+  estimatedInputTokens: number,
+  maxOutputTokensOverride?: number,
+): {
+  budget: RequestBudget
+  requestedOutput: number
+  budgetModel: string
+} {
+  const isOpenAIChannel = getAPIProvider() === 'openai'
+  const budgetModel = isOpenAIChannel
+    ? resolveOpenAIModel(runtimeModel)
+    : runtimeModel
+  const requestedOutput = isOpenAIChannel
+    ? resolveOpenAIMaxTokens(
+        getModelMaxOutputTokens(budgetModel).upperLimit,
+        maxOutputTokensOverride,
+      )
+    : (maxOutputTokensOverride ?? getMaxOutputTokensForModel(budgetModel))
+  const budget = getRequestBudgetForEstimate(
+    budgetModel,
+    estimatedInputTokens,
+    requestedOutput,
+    getSdkBetas(),
+  )
+  return { budget, requestedOutput, budgetModel }
+}
+
 export async function analyzeContextUsage(
   messages: Message[],
   model: string,
@@ -959,6 +1008,8 @@ export async function analyzeContextUsage(
   mainThreadAgentDefinition?: AgentDefinition,
   /** Original messages before microcompact, used to extract API usage */
   originalMessages?: Message[],
+  /** P2-1: programmatic max_tokens override, same one the request uses. */
+  maxOutputTokensOverride?: number,
 ): Promise<ContextData> {
   const runtimeModel = getRuntimeMainLoopModel({
     permissionMode: (await getToolPermissionContext()).mode,
@@ -1206,6 +1257,16 @@ export async function analyzeContextUsage(
   // Use API total if available, otherwise fall back to estimated total
   const finalTotalTokens = totalFromAPI ?? totalIncludingReserved
 
+  const {
+    budget: requestBudget,
+    requestedOutput,
+    budgetModel,
+  } = resolvePanelRequestBudget(
+    runtimeModel,
+    finalTotalTokens,
+    maxOutputTokensOverride,
+  )
+
   // Pre-calculate grid based on model context window and terminal width
   // For narrow screens (< 80 cols), use 5x5 for 200k models, 5x10 for 1M+ models
   // For normal screens, use 10x10 for 200k models, 20x10 for 1M+ models
@@ -1381,12 +1442,14 @@ export async function analyzeContextUsage(
     percentage: Math.round((finalTotalTokens / contextWindow) * 100),
     // G9 (2026-12-08): effective window provenance + this turn's output
     // budget after the window clamp. Panel consumers render both.
-    windowSource: getContextWindowSource(runtimeModel, getSdkBetas()),
-    outputBudgetTokens: clampMaxOutputTokensToWindow(
-      runtimeModel,
-      getModelMaxOutputTokens(runtimeModel).default,
-      finalTotalTokens,
-    ),
+    // P2-1: sourced from the shared request budget so the panel and the
+    // request body can never disagree; a starved budget reads as 0.
+    windowSource: requestBudget.windowSource,
+    outputBudgetTokens: requestBudget.starved ? 0 : requestBudget.maxOutput,
+    budgetModel,
+    requestedOutputTokens: requestedOutput,
+    safetyBufferTokens: requestBudget.safetyBuffer,
+    budgetStarved: requestBudget.starved,
     gridRows,
     model: runtimeModel,
     memoryFiles: memoryFileDetails,

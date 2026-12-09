@@ -147,6 +147,37 @@ export function messageTokenCountFromLastAPIResponse(
   return 0
 }
 
+/**
+ * Whether a usage object reports any input at all.
+ *
+ * `input_tokens + cache_creation + cache_read === 0` is a placeholder, not a
+ * measurement: third-party endpoints (and response proxies that strip usage)
+ * emit `message_start` with empty counters, sometimes with `output_tokens`
+ * filled in. Counting such a usage as "the context is nearly empty" makes the
+ * counter flash to ~0 and every threshold decision silently wrong, so the
+ * single rule is: no input tokens → not a usable usage.
+ */
+export function hasValidInputUsage(usage: Usage | undefined): boolean {
+  if (!usage) return false
+  return (
+    (usage.input_tokens ?? 0) +
+      (usage.cache_creation_input_tokens ?? 0) +
+      (usage.cache_read_input_tokens ?? 0) >
+    0
+  )
+}
+
+/** True when at least one message carries a usable (non-placeholder) usage. */
+export function hasValidInputUsageInMessages(
+  messages: readonly Message[],
+): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message && hasValidInputUsage(getTokenUsage(message))) return true
+  }
+  return false
+}
+
 export function getCurrentUsage(messages: Message[]): {
   input_tokens: number
   output_tokens: number
@@ -157,14 +188,11 @@ export function getCurrentUsage(messages: Message[]): {
     const message = messages[i]
     const usage = message ? getTokenUsage(message) : undefined
     if (usage) {
-      const inputTokens =
-        (usage.input_tokens ?? 0) +
-        (usage.cache_creation_input_tokens ?? 0) +
-        (usage.cache_read_input_tokens ?? 0)
-      // Skip placeholder usage (all zeros) — third-party APIs may emit
-      // message_start without real usage data, causing the context counter
-      // to flash to 0. Fall through to the previous message instead.
-      if (inputTokens === 0 && (usage.output_tokens ?? 0) === 0) continue
+      // Skip placeholder usage — third-party APIs may emit message_start
+      // without real usage data, causing the context counter to flash to 0.
+      // Output-only usage is a placeholder too: it says nothing about the
+      // input the next request will carry.
+      if (!hasValidInputUsage(usage)) continue
       return {
         input_tokens: usage.input_tokens ?? 0,
         output_tokens: usage.output_tokens ?? 0,
@@ -253,7 +281,10 @@ export function tokenCountWithEstimation(messages: readonly Message[]): number {
   while (i >= 0) {
     const message = messages[i]
     const usage = message ? getTokenUsage(message) : undefined
-    if (message && usage) {
+    // Only a usage that reports input tokens anchors the count; a placeholder
+    // (all-zero input, possibly output-only) would make the whole context
+    // look like the tail estimate alone.
+    if (message && usage && hasValidInputUsage(usage)) {
       // Walk back past any earlier sibling records split from the same API
       // response (same message.id) so interleaved tool_results between them
       // are included in the estimation slice.
@@ -289,4 +320,27 @@ export function tokenCountWithEstimation(messages: readonly Message[]): number {
   return roughTokenCountEstimationForMessages(
     messages as Parameters<typeof roughTokenCountEstimationForMessages>[0],
   )
+}
+
+/**
+ * Context size for threshold decisions (auto-compact, blocking limit,
+ * predictive compaction).
+ *
+ * Server usage is authoritative as soon as it reports input tokens. When no
+ * message carries a usable usage — an endpoint that never reports input, or a
+ * proxy that strips it — the message-only estimate misses the system prompt
+ * and the tool schemas entirely, so the caller supplies the payload estimate
+ * (system + tools + full messages) and that is used instead.
+ */
+export function contextTokenCountWithFallback(
+  messages: readonly Message[],
+  payloadEstimate?: number,
+): number {
+  if (hasValidInputUsageInMessages(messages)) {
+    return tokenCountWithEstimation(messages)
+  }
+  if (payloadEstimate !== undefined && Number.isFinite(payloadEstimate)) {
+    return Math.max(payloadEstimate, 0)
+  }
+  return tokenCountWithEstimation(messages)
 }

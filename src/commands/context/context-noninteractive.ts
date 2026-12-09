@@ -116,6 +116,9 @@ function formatContextAsMarkdownTable(data: ContextData): string {
     model,
     windowSource,
     outputBudgetTokens,
+    requestedOutputTokens,
+    safetyBufferTokens,
+    budgetStarved,
     autoCompactThreshold,
     memoryFiles,
     mcpTools,
@@ -135,7 +138,15 @@ function formatContextAsMarkdownTable(data: ContextData): string {
     output += `**Auto-compact at:** ${formatTokens(autoCompactThreshold)} tokens\n`
   }
   if (outputBudgetTokens !== undefined) {
-    output += `**Output budget this turn:** ${formatTokens(outputBudgetTokens)} tokens\n`
+    output += `**Output budget this turn:** ${formatTokens(outputBudgetTokens)} tokens`
+    if (requestedOutputTokens !== undefined) {
+      output += ` (requested ${formatTokens(requestedOutputTokens)}, headroom ${formatTokens(safetyBufferTokens ?? 0)})`
+    }
+    output += '\n'
+  }
+  if (budgetStarved) {
+    output +=
+      '**Request would be refused:** no usable output budget left. Run /compact or start a new session.\n'
   }
 
   // Context-collapse status. Always show when the runtime gate is on —

@@ -102,8 +102,12 @@ import {
   doesMostRecentAssistantMessageExceed200k,
   finalContextTokensFromLastResponse,
   tokenCountWithEstimation,
+  contextTokenCountWithFallback,
 } from './utils/tokens.js'
-import { ESCALATED_MAX_TOKENS } from './utils/context.js'
+import {
+  ESCALATED_MAX_TOKENS,
+  estimateTokensFromPayload,
+} from './utils/context.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from './services/analytics/growthbook.js'
 import { SLEEP_TOOL_NAME } from '@claude-code-best/builtin-tools/tools/SleepTool/prompt.js'
 import { executePostSamplingHooks } from './utils/hooks/postSamplingHooks.js'
@@ -836,6 +840,16 @@ async function* queryLoop(
         (contextCollapse?.isContextCollapseEnabled() ?? false) &&
         isAutoCompactEnabled()
     }
+    // Payload estimate (system + tools + full messages) for the case where no
+    // message carries a usable server usage — an endpoint that reports no
+    // input tokens would otherwise make the whole context look nearly empty
+    // and let a doomed request through. Computed once, shared by blocking,
+    // predictive compaction and autocompact.
+    const payloadTokenEstimate = estimateTokensFromPayload({
+      system: systemPrompt,
+      messages: messagesForQuery,
+      tools: toolUseContext.options.tools,
+    })
     // Hoist media-recovery gate once per turn. Withholding (inside the
     // stream loop) and recovery (after) must agree; CACHED_MAY_BE_STALE can
     // flip during the 5-30s stream, and withhold-without-recover would eat
@@ -853,7 +867,8 @@ async function* queryLoop(
       !collapseOwnsIt
     ) {
       const { isAtBlockingLimit } = calculateTokenWarningState(
-        tokenCountWithEstimation(messagesForQuery) - snipTokensFreed,
+        contextTokenCountWithFallback(messagesForQuery, payloadTokenEstimate) -
+          snipTokensFreed,
         toolUseContext.options.mainLoopModel,
       )
       if (isAtBlockingLimit) {
@@ -872,7 +887,8 @@ async function* queryLoop(
     if (!compactionResult && isAutoCompactEnabled()) {
       const model = toolUseContext.options.mainLoopModel
       const currentTokens =
-        tokenCountWithEstimation(messagesForQuery) - snipTokensFreed
+        contextTokenCountWithFallback(messagesForQuery, payloadTokenEstimate) -
+        snipTokensFreed
       const estimatedGrowth = estimateMaxTurnGrowth(model)
       const predictiveThreshold =
         getEffectiveContextWindowSize(model) - estimatedGrowth

@@ -279,6 +279,8 @@ export function clampMaxOutputTokensToWindow(
  * can never disagree about the same payload.
  */
 export type RequestBudget = {
+  /** Model this budget was resolved for (the one the endpoint will see). */
+  model: string
   /** Effective window after modelContextWindows / observed / maxContextTokens. */
   window: number
   windowSource: ContextWindowSource
@@ -319,6 +321,7 @@ export function getRequestBudgetForEstimate(
     safetyBuffer,
   )
   return {
+    model,
     window,
     windowSource: source,
     safetyBuffer,
@@ -346,18 +349,48 @@ export function getRequestBudget(
 }
 
 /**
- * User-facing text for a request that was refused before dispatch. Names the
- * window, the usage that caused it, and the two knobs that actually change the
- * outcome — the output-token env var cannot, because the clamp runs after it.
+ * User-facing text for a request that was refused before dispatch.
+ *
+ * The remedy depends on WHERE the window came from, and telling a user on a
+ * 260K self-hosted endpoint to "raise maxContextTokens" is worse than useless:
+ * the cap only clamps DOWN, so the 200K they are seeing is the default, not a
+ * cap. The message names the model, the window, its source and the estimated
+ * input, then points at the knob that actually changes the outcome.
  */
 export function formatBudgetStarvationMessage(budget: RequestBudget): string {
   const pct = Math.round((budget.estimatedInput / budget.window) * 100)
-  return (
+  const head =
     `API Error: Context is at ~${pct}% of the ${budget.window}-token window ` +
-    `(${budget.estimatedInput} tokens used, ${budget.maxOutput} left for output). ` +
-    `This request was not sent. Run /compact or start a new session; ` +
-    `to enlarge the usable window, raise maxContextTokens in settings.json.`
-  )
+    `for ${budget.model} (${budget.estimatedInput} tokens used, ${budget.maxOutput} left for output; ` +
+    `window source: ${budget.windowSource}). This request was not sent.`
+
+  switch (budget.windowSource) {
+    case 'settings-cap':
+      return (
+        `${head} maxContextTokens caps the usable budget and cannot exceed the ` +
+        `endpoint's real window: raise it only up to the window declared in ` +
+        `modelContextWindows for this model. Run /compact or start a new session to free space.`
+      )
+    case 'observed':
+      return (
+        `${head} This window was learned from an endpoint error. Run /compact or start a ` +
+        `new session; if the learned value is wrong, run /context clear-observed (add --all ` +
+        `to clear every endpoint) or point ANTHROPIC_BASE_URL / OPENAI_BASE_URL at the right endpoint.`
+      )
+    case 'model-map':
+    case 'env':
+      return (
+        `${head} Run /compact or start a new session; to shrink the reserved output, lower ` +
+        `CLAUDE_CODE_MAX_OUTPUT_TOKENS. Raising maxContextTokens cannot enlarge a declared window.`
+      )
+    default:
+      return (
+        `${head} Run /compact or start a new session. If this endpoint really has a larger ` +
+        `window, declare it with modelContextWindows in settings.json ` +
+        `({"${budget.model}": <tokens>}) or set CLAUDE_CODE_MAX_CONTEXT_TOKENS — ` +
+        `raising maxContextTokens alone does not change the default 200K window.`
+      )
+  }
 }
 
 function resolveContextWindowRaw(model: string, betas?: string[]): number {
