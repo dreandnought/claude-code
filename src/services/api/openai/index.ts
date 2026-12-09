@@ -67,8 +67,10 @@ import {
 } from '../../../utils/context.js'
 import {
   API_ERROR_MESSAGE_PREFIX,
+  type ContextOverflowDetection,
   createPromptTooLongErrorMessage,
   detectContextOverflowError,
+  recordProvisionalOverflowLimit,
 } from '../errors.js'
 import { recordObservedContextLimit } from '../../../utils/contextLimitOverride.js'
 import {
@@ -265,6 +267,8 @@ export async function* queryModelOpenAI(
   // 1. Resolve model name. Hoisted above the try so the catch block can learn
   //    against the exact model the request was budgeted with.
   const openaiModel = resolveOpenAIModel(options.model)
+  // Window this turn was budgeted against, kept for the 413 fallback in catch.
+  let budgetWindow: number | undefined
   try {
     // 2. Normalize messages using shared preprocessing
     const messagesForAPI = normalizeMessagesForAPI(messages, tools)
@@ -395,6 +399,7 @@ export async function* queryModelOpenAI(
       requestedMaxTokens,
     )
     const maxTokens = budget.maxOutput
+    budgetWindow = budget.window
 
     // Pre-dispatch gate: a starved budget produces a few hundred tokens of
     // answer and then three continuation retries that re-send the full
@@ -669,7 +674,9 @@ export async function* queryModelOpenAI(
     // Learn against the model the endpoint actually saw: getRequestBudget
     // above budgets with `openaiModel`, so a value recorded under
     // `options.model` would never be read back on the next turn.
-    const overflow = learnContextOverflowFromError(openaiModel, error)
+    const overflow = learnContextOverflowFromError(openaiModel, error, {
+      currentWindow: budgetWindow,
+    })
     if (overflow) {
       logForDebugging(
         `[OpenAI] context overflow: session model=${options.model} upstream model=${openaiModel} learned limit=${overflow.limit ?? 'unknown'}`,
@@ -701,17 +708,45 @@ export async function* queryModelOpenAI(
 export function learnContextOverflowFromError(
   model: string,
   error: unknown,
-): { limit?: number; detail: string } | null {
+  options?: { currentWindow?: number; endpoint?: string },
+): ContextOverflowDetection | null {
   const overflow = detectContextOverflowError(error)
   if (!overflow) return null
   if (overflow.limit !== undefined) {
-    recordObservedContextLimit(model, overflow.limit)
+    recordObservedContextLimit(model, overflow.limit, {
+      endpoint: options?.endpoint,
+    })
     logForDebugging(
       `[OpenAI] recorded observed context limit for ${model}: ${overflow.limit}`,
       { level: 'info' },
     )
+  } else if (
+    overflow.kind === 'request_body' &&
+    options?.currentWindow !== undefined &&
+    !isOfficialOpenAIEndpoint(options.endpoint)
+  ) {
+    const next = recordProvisionalOverflowLimit(
+      model,
+      options.currentWindow,
+      options.endpoint,
+    )
+    logForDebugging(
+      `[OpenAI] request body rejected (413) for ${model}: provisional window ${next ?? 'unchanged'} (was ${options.currentWindow})`,
+      { level: 'warn' },
+    )
   }
   return overflow
+}
+
+/** Official OpenAI endpoints never get the proportional 413 downscale. */
+function isOfficialOpenAIEndpoint(endpoint?: string): boolean {
+  const base = endpoint ?? process.env.OPENAI_BASE_URL
+  if (!base) return true
+  try {
+    return new URL(base).host.toLowerCase() === 'api.openai.com'
+  } catch {
+    return false
+  }
 }
 
 /**

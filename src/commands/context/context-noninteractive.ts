@@ -8,6 +8,10 @@ import {
   analyzeContextUsage,
   type ContextData,
 } from '../../utils/analyzeContext.js'
+import {
+  clearObservedContextLimitForScope,
+  clearObservedContextLimits,
+} from '../../utils/contextLimitOverride.js'
 import { formatTokens } from '../../utils/format.js'
 import { getMessagesAfterCompactBoundary } from '../../utils/messages.js'
 import { getSourceDisplayName } from '../../utils/settings/constants.js'
@@ -77,9 +81,25 @@ export async function collectContextData(
 }
 
 export async function call(
-  _args: string,
+  args: string,
   context: ToolUseContext,
 ): Promise<{ type: 'text'; value: string }> {
+  if (args.trim().startsWith('clear-observed')) {
+    if (args.includes('--all')) {
+      clearObservedContextLimits()
+      return {
+        type: 'text' as const,
+        value:
+          'Cleared every learned context limit (memory and project cache).',
+      }
+    }
+    const model = context.options.mainLoopModel
+    clearObservedContextLimitForScope(model)
+    return {
+      type: 'text' as const,
+      value: `Cleared the learned context limit for ${model} on the current endpoint.`,
+    }
+  }
   const data = await collectContextData(context)
   return {
     type: 'text' as const,

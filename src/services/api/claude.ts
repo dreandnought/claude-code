@@ -26,6 +26,13 @@ import {
   isFirstPartyAnthropicBaseUrl,
 } from 'src/utils/model/providers.js'
 import {
+  armLongContextDispatchBudget,
+  createStreamIdleWatchdog,
+  getNonstreamingFallbackTimeoutMs as getNonstreamingFallbackTimeoutMsFor,
+  getStreamIdleTimeoutMs,
+  isStreamWatchdogEnabled,
+} from './longContext.js'
+import {
   getAttributionHeader,
   getCLISyspromptPrefix,
 } from '../../constants/system.js'
@@ -830,13 +837,15 @@ function shouldDeferLspTool(tool: Tool): boolean {
  * (~5min) so a hung fallback to a wedged backend surfaces a clean
  * APIConnectionTimeoutError instead of stalling past SIGKILL.
  *
- * Otherwise defaults to 300s — long enough for slow backends without
- * approaching the API's 10-minute non-streaming boundary.
+ * Official Anthropic defaults to 300s. Self-hosted endpoints get 600s: they
+ * emit nothing until the whole prompt is prefilled, so a 200k+ request that is
+ * still computing must not be cut off and re-sent.
  */
 function getNonstreamingFallbackTimeoutMs(): number {
-  const override = parseInt(process.env.API_TIMEOUT_MS || '', 10)
-  if (override) return override
-  return isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) ? 120_000 : 300_000
+  return getNonstreamingFallbackTimeoutMsFor({
+    isSelfHosted: !isFirstPartyAnthropicBaseUrl(),
+    isRemote: isEnvTruthy(process.env.CLAUDE_CODE_REMOTE),
+  })
 }
 
 /**
@@ -1700,6 +1709,14 @@ async function* queryModel(
     const clampedMaxOutputTokens = budget.maxOutput
     requestBudget = budget
 
+    // A self-hosted endpoint prefills the whole prompt before the first chunk,
+    // so streaming, retries and the non-streaming fallback must share one
+    // ceiling instead of each starting its own 11-attempt chain.
+    armLongContextDispatchBudget({
+      estimatedInput: budget.estimatedInput,
+      isSelfHosted: !isFirstPartyAnthropicBaseUrl(),
+    })
+
     const hasThinking =
       thinkingConfig.type !== 'disabled' &&
       !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_THINKING)
@@ -2043,48 +2060,28 @@ async function* queryModel(
     // kill hung streams. Without this, a silently dropped connection can hang
     // the session indefinitely since the SDK's request timeout only covers the
     // initial fetch(), not the streaming body.
-    const streamWatchdogEnabled = isEnvTruthy(
-      process.env.CLAUDE_ENABLE_STREAM_WATCHDOG,
-    )
-    const STREAM_IDLE_TIMEOUT_MS =
-      parseInt(process.env.CLAUDE_STREAM_IDLE_TIMEOUT_MS || '', 10) || 90_000
-    const STREAM_IDLE_WARNING_MS = STREAM_IDLE_TIMEOUT_MS / 2
+    const streamWatchdogEnabled = isStreamWatchdogEnabled()
+    const STREAM_IDLE_TIMEOUT_MS = getStreamIdleTimeoutMs({
+      isSelfHosted: !isFirstPartyAnthropicBaseUrl(),
+    })
     let streamIdleAborted = false
     // performance.now() snapshot when watchdog fires, for measuring abort propagation delay
     let streamWatchdogFiredAt: number | null = null
-    let streamIdleWarningTimer: ReturnType<typeof setTimeout> | null = null
-    let streamIdleTimer: ReturnType<typeof setTimeout> | null = null
-    function clearStreamIdleTimers(): void {
-      if (streamIdleWarningTimer !== null) {
-        clearTimeout(streamIdleWarningTimer)
-        streamIdleWarningTimer = null
-      }
-      if (streamIdleTimer !== null) {
-        clearTimeout(streamIdleTimer)
-        streamIdleTimer = null
-      }
-    }
-    function resetStreamIdleTimer(): void {
-      clearStreamIdleTimers()
-      if (!streamWatchdogEnabled) {
-        return
-      }
-      streamIdleWarningTimer = setTimeout(
-        warnMs => {
-          logForDebugging(
-            `Streaming idle warning: no chunks received for ${warnMs / 1000}s`,
-            { level: 'warn' },
-          )
-          logForDiagnosticsNoPII('warn', 'cli_streaming_idle_warning')
-        },
-        STREAM_IDLE_WARNING_MS,
-        STREAM_IDLE_WARNING_MS,
-      )
-      streamIdleTimer = setTimeout(() => {
+    const streamIdleWatchdog = createStreamIdleWatchdog({
+      enabled: streamWatchdogEnabled,
+      idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
+      onWarning: warnMs => {
+        logForDebugging(
+          `Streaming idle warning: no chunks received for ${warnMs / 1000}s`,
+          { level: 'warn' },
+        )
+        logForDiagnosticsNoPII('warn', 'cli_streaming_idle_warning')
+      },
+      onTimeout: timeoutMs => {
         streamIdleAborted = true
         streamWatchdogFiredAt = performance.now()
         logForDebugging(
-          `Streaming idle timeout: no chunks received for ${STREAM_IDLE_TIMEOUT_MS / 1000}s, aborting stream`,
+          `Streaming idle timeout: no chunks received for ${timeoutMs / 1000}s, aborting stream`,
           { level: 'error' },
         )
         logForDiagnosticsNoPII('error', 'cli_streaming_idle_timeout')
@@ -2093,10 +2090,16 @@ async function* queryModel(
             options.model as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
           request_id: (streamRequestId ??
             'unknown') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-          timeout_ms: STREAM_IDLE_TIMEOUT_MS,
+          timeout_ms: timeoutMs,
         })
         releaseStreamResources()
-      }, STREAM_IDLE_TIMEOUT_MS)
+      },
+    })
+    function clearStreamIdleTimers(): void {
+      streamIdleWatchdog.clear()
+    }
+    function resetStreamIdleTimer(): void {
+      streamIdleWatchdog.reset()
     }
     resetStreamIdleTimer()
 
@@ -2965,6 +2968,8 @@ async function* queryModel(
         yield getAssistantMessageFromError(error, errorModel, {
           messages,
           messagesForAPI,
+          contextWindow: requestBudget?.window,
+          isOfficialEndpoint: isFirstPartyAnthropicBaseUrl(),
         })
         releaseStreamResources()
         return
@@ -3023,6 +3028,8 @@ async function* queryModel(
       yield getAssistantMessageFromError(error, errorModel, {
         messages,
         messagesForAPI,
+        contextWindow: requestBudget?.window,
+        isOfficialEndpoint: isFirstPartyAnthropicBaseUrl(),
       })
       releaseStreamResources()
       return

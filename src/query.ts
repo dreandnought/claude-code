@@ -47,7 +47,9 @@ import { logError } from './utils/log.js'
 import {
   PROMPT_TOO_LONG_ERROR_MESSAGE,
   isPromptTooLongMessage,
+  resetProvisionalOverflowDownscale,
 } from './services/api/errors.js'
+import { resetLongContextDispatchBudget } from './services/api/longContext.js'
 import { logAntError, logForDebugging } from './utils/debug.js'
 import {
   createUserMessage,
@@ -464,6 +466,15 @@ async function* queryLoop(
   // without shrinking the history reproduces the same cut, and each attempt
   // re-sends the full context.
   let budgetLimitedCompactAttempted = false
+
+  // A proxy 413 without any window in the message may downscale the current
+  // endpoint window to 80% at most once per user turn; a second rejection in
+  // the same turn would compound 0.8^n until the session is unusable.
+  resetProvisionalOverflowDownscale()
+
+  // Same for the long-context dispatch ceiling: streaming, retries and the
+  // non-streaming fallback share one budget per user turn.
+  resetLongContextDispatchBudget()
 
   // eslint-disable-next-line no-constant-condition
   while (true) {

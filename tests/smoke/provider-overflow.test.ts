@@ -6,11 +6,25 @@
  * compact 重试）②从中解析出真实上限（remember per model）。文案匹配表是
  * 纯字符串契约，重构时最容易被改坏，这里逐 provider 钉住。
  */
-import { describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { APIError } from '@anthropic-ai/sdk'
 import {
+  createPromptTooLongErrorMessage,
   detectContextOverflowError,
+  getAssistantMessageFromError,
+  getPromptTooLongTokenGap,
+  isPromptTooLongMessage,
   parseAdvertisedContextLimit,
+  parsePromptTooLongTokenCounts,
+  recordProvisionalOverflowLimit,
+  resetProvisionalOverflowDownscale,
 } from '../../src/services/api/errors'
+import {
+  clearObservedContextLimits,
+  getObservedContextLimit,
+  getObservedContextLimitEntry,
+} from '../../src/utils/contextLimitOverride'
+import { setSessionSettingsCache } from '../../src/utils/settings/settingsCache'
 
 describe('overflow detection: cross-provider message corpus', () => {
   const overflowCases: Array<[string, string, number | undefined]> = [
@@ -89,5 +103,188 @@ describe('advertised limit parsing', () => {
 
   test('returns undefined when no number present', () => {
     expect(parseAdvertisedContextLimit('input is too long')).toBeUndefined()
+  })
+
+  test('parses vLLM engine wording without a "tokens" suffix', () => {
+    expect(
+      parseAdvertisedContextLimit(
+        'The decoder prompt (length 300000) is longer than the maximum model length of 262144.',
+      ),
+    ).toBe(262_144)
+  })
+})
+
+describe('overflow classification (P1-6)', () => {
+  beforeEach(() => {
+    resetProvisionalOverflowDownscale()
+    clearObservedContextLimits()
+    setSessionSettingsCache({ settings: {}, errors: [] })
+  })
+
+  afterEach(() => {
+    resetProvisionalOverflowDownscale()
+    clearObservedContextLimits()
+    setSessionSettingsCache({ settings: {}, errors: [] })
+  })
+
+  test('bare 413 is a request-body rejection and yields PTL', () => {
+    const err = new APIError(
+      413,
+      undefined,
+      'Request Entity Too Large',
+      new Headers(),
+    )
+    const detected = detectContextOverflowError(err)
+    expect(detected?.kind).toBe('request_body')
+    expect(detected?.limit).toBeUndefined()
+    expect(isPromptTooLongMessage(getAssistantMessageFromError(err, 'm'))).toBe(
+      true,
+    )
+  })
+
+  test('nginx-style HTML 413 is a request-body rejection', () => {
+    const err = new APIError(
+      413,
+      undefined,
+      '<html><head><title>413 Request Entity Too Large</title></head></html>',
+      new Headers(),
+    )
+    const detected = detectContextOverflowError(err)
+    expect(detected?.kind).toBe('request_body')
+    expect(detected?.limit).toBeUndefined()
+  })
+
+  test('a 413 that names the model window stays a model-context overflow', () => {
+    const err = new APIError(
+      413,
+      undefined,
+      "This model's maximum context length is 262144 tokens",
+      new Headers(),
+    )
+    const detected = detectContextOverflowError(err)
+    expect(detected?.kind).toBe('model_context')
+    expect(detected?.limit).toBe(262_144)
+  })
+
+  test('vLLM engine wording yields PTL and learns the window', () => {
+    const err = new Error(
+      'ValueError: The decoder prompt (length 300000) is longer than the maximum model length of 262144.',
+    )
+    expect(detectContextOverflowError(err)?.kind).toBe('model_context')
+    const message = getAssistantMessageFromError(err, 'smoke-engine-model')
+    expect(isPromptTooLongMessage(message)).toBe(true)
+    expect(getObservedContextLimit('smoke-engine-model')).toBe(262_144)
+  })
+
+  test('engine wording exposes the limit but never an invented actual count', () => {
+    const detail = 'is longer than the maximum model length of 262144'
+    const parsed = parsePromptTooLongTokenCounts(detail)
+    expect(parsed.limitTokens).toBe(262_144)
+    expect(parsed.actualTokens).toBeUndefined()
+    expect(
+      getPromptTooLongTokenGap(createPromptTooLongErrorMessage(detail)),
+    ).toBeUndefined()
+  })
+
+  test('openai wording exposes both counts and the gap', () => {
+    const detail =
+      "This model's maximum context length is 131072 tokens. However, you requested 150000 tokens (137500 in the messages, 12500 in the completion)."
+    const parsed = parsePromptTooLongTokenCounts(detail)
+    expect(parsed.limitTokens).toBe(131_072)
+    expect(parsed.actualTokens).toBe(150_000)
+    expect(
+      getPromptTooLongTokenGap(createPromptTooLongErrorMessage(detail)),
+    ).toBe(18_928)
+  })
+
+  test('"input X tokens > maximum Y" exposes both counts', () => {
+    const detail = 'input 150000 tokens > maximum 131072'
+    const parsed = parsePromptTooLongTokenCounts(detail)
+    expect(parsed.actualTokens).toBe(150_000)
+    expect(parsed.limitTokens).toBe(131_072)
+    expect(
+      getPromptTooLongTokenGap(createPromptTooLongErrorMessage(detail)),
+    ).toBe(18_928)
+  })
+
+  test('self-hosted request-body 413 downscales to 80% and marks provisional', () => {
+    const err = new APIError(
+      413,
+      undefined,
+      'Request Entity Too Large',
+      new Headers(),
+    )
+    getAssistantMessageFromError(err, 'smoke-413-model', {
+      contextWindow: 200_000,
+      isOfficialEndpoint: false,
+    })
+    expect(getObservedContextLimit('smoke-413-model')).toBe(160_000)
+    expect(getObservedContextLimitEntry('smoke-413-model')?.source).toBe(
+      'provisional-413',
+    )
+  })
+
+  test('at most one downscale per user turn', () => {
+    const err = new APIError(
+      413,
+      undefined,
+      'Request Entity Too Large',
+      new Headers(),
+    )
+    getAssistantMessageFromError(err, 'smoke-413-turn', {
+      contextWindow: 200_000,
+      isOfficialEndpoint: false,
+    })
+    expect(getObservedContextLimit('smoke-413-turn')).toBe(160_000)
+
+    // A second rejection in the same turn must not compound 0.8^n.
+    getAssistantMessageFromError(err, 'smoke-413-turn', {
+      contextWindow: 160_000,
+      isOfficialEndpoint: false,
+    })
+    expect(getObservedContextLimit('smoke-413-turn')).toBe(160_000)
+
+    resetProvisionalOverflowDownscale()
+    getAssistantMessageFromError(err, 'smoke-413-turn', {
+      contextWindow: 160_000,
+      isOfficialEndpoint: false,
+    })
+    expect(getObservedContextLimit('smoke-413-turn')).toBe(128_000)
+  })
+
+  test('a 413 that names a window uses it, never a ratio', () => {
+    const err = new APIError(
+      413,
+      undefined,
+      "This model's maximum context length is 262144 tokens",
+      new Headers(),
+    )
+    getAssistantMessageFromError(err, 'smoke-413-named', {
+      contextWindow: 200_000,
+      isOfficialEndpoint: false,
+    })
+    expect(getObservedContextLimit('smoke-413-named')).toBe(262_144)
+    expect(getObservedContextLimitEntry('smoke-413-named')?.source).toBe(
+      'error-limit',
+    )
+  })
+
+  test('official endpoints never get the proportional downscale', () => {
+    const err = new APIError(
+      413,
+      undefined,
+      'Request Entity Too Large',
+      new Headers(),
+    )
+    getAssistantMessageFromError(err, 'smoke-413-official', {
+      contextWindow: 200_000,
+      isOfficialEndpoint: true,
+    })
+    expect(getObservedContextLimit('smoke-413-official')).toBeUndefined()
+  })
+
+  test('the downscale never goes below the 4096 floor', () => {
+    expect(recordProvisionalOverflowLimit('smoke-413-floor', 4_500)).toBe(4_096)
+    expect(getObservedContextLimit('smoke-413-floor')).toBe(4_096)
   })
 })

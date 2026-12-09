@@ -46,6 +46,11 @@ import {
 } from '../rateLimitMocking.js'
 import { REPEATED_529_ERROR_MESSAGE } from './errors.js'
 import { extractConnectionErrorDetails } from './errorUtils.js'
+import {
+  consumeLongContextDispatch,
+  getLongContextDispatchState,
+  LongContextDispatchExhaustedError,
+} from './longContext.js'
 
 const abortError = () => new APIUserAbortError()
 
@@ -189,6 +194,27 @@ export async function* withRetry<T>(
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
     if (options.signal?.aborted) {
       throw new APIUserAbortError()
+    }
+
+    // Long-context dispatch budget: every real send of a 100k+ self-hosted
+    // request costs a full prefill, so streaming, retries and the
+    // non-streaming fallback share one ceiling per user turn. Checked outside
+    // the try below so exhaustion surfaces the last error instead of entering
+    // another retry decision; aborts are handled above and never consume it.
+    if (!consumeLongContextDispatch()) {
+      const dispatchState = getLongContextDispatchState()
+      logForDebugging(
+        `Long-context dispatch budget exhausted (${dispatchState.used}/${dispatchState.max}); surfacing the last error`,
+        { level: 'error' },
+      )
+      throw new CannotRetryError(
+        lastError ??
+          new LongContextDispatchExhaustedError(
+            dispatchState.used,
+            dispatchState.max,
+          ),
+        retryContext,
+      )
     }
 
     // Capture whether fast mode is active before this attempt

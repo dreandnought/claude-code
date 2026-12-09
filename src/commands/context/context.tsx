@@ -6,6 +6,7 @@ import { microcompactMessages } from '../../services/compact/microCompact.js';
 import type { LocalJSXCommandOnDone } from '../../types/command.js';
 import type { Message } from '../../types/message.js';
 import { analyzeContextUsage } from '../../utils/analyzeContext.js';
+import { clearObservedContextLimitForScope, clearObservedContextLimits } from '../../utils/contextLimitOverride.js';
 import { getMessagesAfterCompactBoundary } from '../../utils/messages.js';
 import { renderToAnsiString } from '../../utils/staticRender.js';
 
@@ -27,12 +28,32 @@ function toApiView(messages: Message[]): Message[] {
   return view;
 }
 
-export async function call(onDone: LocalJSXCommandOnDone, context: LocalJSXCommandContext): Promise<React.ReactNode> {
+export async function call(
+  onDone: LocalJSXCommandOnDone,
+  context: LocalJSXCommandContext,
+  args = '',
+): Promise<React.ReactNode> {
   const {
     messages,
     getAppState,
     options: { mainLoopModel, tools },
   } = context;
+
+  // `/context clear-observed [--all]` — learned context limits are scoped per
+  // endpoint, so a stale observation from a smaller endpoint can only be
+  // dropped from here.
+  if (args.trim().startsWith('clear-observed')) {
+    if (args.includes('--all')) {
+      clearObservedContextLimits();
+      onDone('Cleared every learned context limit (memory and project cache).');
+      return null;
+    }
+    clearObservedContextLimitForScope(mainLoopModel);
+    onDone(
+      `Cleared the learned context limit for ${mainLoopModel} on the current endpoint. Use /context clear-observed --all to clear every endpoint.`,
+    );
+    return null;
+  }
 
   const apiView = toApiView(messages);
 

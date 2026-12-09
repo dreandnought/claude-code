@@ -2,6 +2,9 @@
 import { CONTEXT_1M_BETA_HEADER } from '../constants/betas.js'
 import { getGlobalConfig } from './config.js'
 import { getObservedContextLimit } from './contextLimitOverride.js'
+// Side-effect import: installs the settings-aware endpoint resolver and the
+// disk store behind the observed-limit table.
+import './contextLimitRuntime.js'
 import { isEnvTruthy } from './envUtils.js'
 import { getCanonicalName } from './model/model.js'
 import { resolveAntModel } from './model/antModels.js'

@@ -28,7 +28,13 @@ import {
   getDefaultMainLoopModelSetting,
   isNonCustomOpusModel,
 } from 'src/utils/model/model.js'
-import { recordObservedContextLimit } from 'src/utils/contextLimitOverride.js'
+import {
+  buildContextScopeKey,
+  recordObservedContextLimit,
+} from 'src/utils/contextLimitOverride.js'
+// Side-effect import: the observed-limit table must be scoped and persisted
+// exactly like the window resolution in utils/context.ts.
+import 'src/utils/contextLimitRuntime.js'
 import { getModelStrings } from 'src/utils/model/modelStrings.js'
 import { getAPIProvider } from 'src/utils/model/providers.js'
 import { getIsNonInteractiveSession } from '../../bootstrap/state.js'
@@ -37,6 +43,7 @@ import {
   PDF_TARGET_RAW_SIZE,
 } from '../../constants/apiLimits.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
+import { logForDebugging } from '../../utils/debug.js'
 import { formatFileSize } from '../../utils/format.js'
 import { ImageResizeError } from '../../utils/imageResizer.js'
 import { ImageSizeError } from '../../utils/imageValidation.js'
@@ -107,6 +114,8 @@ const CONTEXT_OVERFLOW_PATTERNS: RegExp[] = [
   /reduce the length of the messages/i,
   /(?:prompt|input|messages?)[^.\n]{0,48}(?:is|are)?\s*too long/i,
   /exceeds? (?:the )?(?:model'?s )?maximum (?:context|input)(?: length| window)?/i,
+  // vLLM engine level: "is longer than the maximum model length of 262144"
+  /maximum model length of\s*\d+/i,
   // Anthropic-style input+max_tokens overflow (already handled above, kept for
   // completeness when the status is not 400)
   /input length and\s*`?max_tokens`?\s*exceed/i,
@@ -118,11 +127,17 @@ const CONTEXT_OVERFLOW_PATTERNS: RegExp[] = [
   /token count[^.\n]{0,48}exceed/i,
 ]
 
-const CONTEXT_LIMIT_PATTERNS: RegExp[] = [
-  /maximum context length is\s*(\d{4,9})/i,
-  /range of input length should be\s*\[\s*\d+\s*,\s*(\d{4,9})\s*\]/i,
-  /(?:maximum|limit|max)\.?\D{0,24}(\d{4,9})\s*tokens/i,
-  /(\d{4,9})\s*tokens?\s*>\s*(\d{4,9})/,
+const CONTEXT_LIMIT_PATTERNS: Array<{ pattern: RegExp; group: 1 | 2 }> = [
+  { pattern: /maximum context length is\s*(\d{4,9})/i, group: 1 },
+  // vLLM engine wording carries no "tokens" suffix.
+  { pattern: /maximum model length of\s*(\d{4,9})/i, group: 1 },
+  {
+    pattern: /range of input length should be\s*\[\s*\d+\s*,\s*(\d{4,9})\s*\]/i,
+    group: 1,
+  },
+  { pattern: /(?:maximum|limit|max)\.?\D{0,24}(\d{4,9})\s*tokens/i, group: 1 },
+  // "X tokens > Y maximum" → the limit is the second group.
+  { pattern: /(\d{4,9})\s*tokens?\s*>\s*(\d{4,9})/, group: 2 },
 ]
 
 /**
@@ -132,12 +147,10 @@ const CONTEXT_LIMIT_PATTERNS: RegExp[] = [
 export function parseAdvertisedContextLimit(
   message: string,
 ): number | undefined {
-  for (const [index, pattern] of CONTEXT_LIMIT_PATTERNS.entries()) {
+  for (const { pattern, group } of CONTEXT_LIMIT_PATTERNS) {
     const match = message.match(pattern)
     if (!match) continue
-    // "X tokens > Y maximum" → the limit is the second group
-    const raw =
-      index === CONTEXT_LIMIT_PATTERNS.length - 1 ? match[2] : match[1]
+    const raw = match[group]
     if (!raw) continue
     const value = parseInt(raw, 10)
     if (Number.isFinite(value) && value >= 4_096 && value <= 20_000_000) {
@@ -147,17 +160,33 @@ export function parseAdvertisedContextLimit(
   return undefined
 }
 
+export type ContextOverflowDetection = {
+  /**
+   * `model_context`: the endpoint rejected the request because it exceeds the
+   * model's window. `request_body`: a reverse proxy rejected the payload
+   * before it reached the engine (bare 413, nginx HTML page), so nothing can
+   * be concluded about the model window.
+   */
+  kind: 'model_context' | 'request_body'
+  limit?: number
+  detail: string
+}
+
 /**
  * Detect a context-overflow error from any provider. Returns null when the
  * error is unrelated (auth, rate limit, media size, ...).
  */
 export function detectContextOverflowError(
   error: unknown,
-): { limit?: number; detail: string } | null {
+): ContextOverflowDetection | null {
+  const is413 = error instanceof APIError && error.status === 413
   if (!(error instanceof Error) || !error.message) {
     // Bare 413s still carry the status even without a useful message
-    if (error instanceof APIError && error.status === 413) {
-      return { detail: error.message ?? 'Request entity too large (413)' }
+    if (is413) {
+      return {
+        kind: 'request_body',
+        detail: error.message ?? 'Request entity too large (413)',
+      }
     }
     return null
   }
@@ -173,32 +202,113 @@ export function detectContextOverflowError(
   }
 
   const matched = CONTEXT_OVERFLOW_PATTERNS.some(p => p.test(message))
-  const is413 = error instanceof APIError && error.status === 413
   if (!matched && !is413) return null
 
   return {
+    // Model-context wording wins over the status: a 413 that names the model
+    // window is still an authoritative window signal.
+    kind: matched ? 'model_context' : 'request_body',
     limit: parseAdvertisedContextLimit(message),
     detail: message,
   }
 }
 
 /**
+ * Proportional fallback for overflow errors that carry no window at all: a
+ * reverse proxy rejected the body, so the only thing we know is that the
+ * current budget is too large. Downscale the CURRENT endpoint window to 80%
+ * (floor 4096) and mark the observation as provisional.
+ *
+ * At most one downscale per endpoint+model per user turn — `reset` is called
+ * at the start of each turn — so a proxy that keeps rejecting cannot compound
+ * 0.8^n until the session is unusable.
+ */
+const provisionalDownscaleScopes = new Set<string>()
+const PROVISIONAL_DOWNSCALE_RATIO = 0.8
+const PROVISIONAL_MIN_LIMIT = 4_096
+
+export function resetProvisionalOverflowDownscale(): void {
+  provisionalDownscaleScopes.clear()
+}
+
+export function recordProvisionalOverflowLimit(
+  model: string,
+  currentWindow: number,
+  endpoint?: string,
+): number | undefined {
+  if (!model) return undefined
+  if (!Number.isFinite(currentWindow) || currentWindow <= 0) return undefined
+  const scope = buildContextScopeKey(endpoint, model)
+  if (provisionalDownscaleScopes.has(scope)) return undefined
+  const next = Math.max(
+    PROVISIONAL_MIN_LIMIT,
+    Math.floor(currentWindow * PROVISIONAL_DOWNSCALE_RATIO),
+  )
+  if (next >= currentWindow) return undefined
+  provisionalDownscaleScopes.add(scope)
+  recordObservedContextLimit(model, next, {
+    endpoint,
+    source: 'provisional-413',
+  })
+  return next
+}
+
+/**
  * Parse actual/limit token counts from a raw prompt-too-long API error
- * message like "prompt is too long: 137500 tokens > 135000 maximum".
- * The raw string may be wrapped in SDK prefixes or JSON envelopes, or
- * have different casing (Vertex), so this is intentionally lenient.
+ * message. The raw string may be wrapped in SDK prefixes or JSON envelopes,
+ * or have different casing (Vertex), so this is intentionally lenient.
+ *
+ * Supported shapes:
+ * - "prompt is too long: 137500 tokens > 135000 maximum"
+ * - "input 150000 tokens > maximum 131072"
+ * - "maximum context length is 131072 tokens ... you requested 150000 tokens"
+ * - "maximum model length of 262144" — limit only, no actual to invent
  */
 export function parsePromptTooLongTokenCounts(rawMessage: string): {
   actualTokens: number | undefined
   limitTokens: number | undefined
 } {
-  const match = rawMessage.match(
+  const ptl = rawMessage.match(
     /prompt is too long[^0-9]*(\d+)\s*tokens?\s*>\s*(\d+)/i,
   )
-  return {
-    actualTokens: match ? parseInt(match[1]!, 10) : undefined,
-    limitTokens: match ? parseInt(match[2]!, 10) : undefined,
+  if (ptl) {
+    return {
+      actualTokens: parseInt(ptl[1]!, 10),
+      limitTokens: parseInt(ptl[2]!, 10),
+    }
   }
+
+  const inputOverMax = rawMessage.match(
+    /input\s+(\d+)\s*tokens?\s*>\s*maximum\s+(\d+)/i,
+  )
+  if (inputOverMax) {
+    return {
+      actualTokens: parseInt(inputOverMax[1]!, 10),
+      limitTokens: parseInt(inputOverMax[2]!, 10),
+    }
+  }
+
+  const maxContext = rawMessage.match(
+    /maximum context length is\s*(\d+)\s*tokens/i,
+  )
+  const requested = rawMessage.match(/requested\s+(\d+)\s*tokens/i)
+  if (maxContext && requested) {
+    return {
+      actualTokens: parseInt(requested[1]!, 10),
+      limitTokens: parseInt(maxContext[1]!, 10),
+    }
+  }
+
+  // Engine wording gives the window but never an "actual" figure.
+  const modelLength = rawMessage.match(/maximum model length of\s*(\d+)/i)
+  if (modelLength) {
+    return {
+      actualTokens: undefined,
+      limitTokens: parseInt(modelLength[1]!, 10),
+    }
+  }
+
+  return { actualTokens: undefined, limitTokens: undefined }
 }
 
 /**
@@ -534,6 +644,12 @@ export function getAssistantMessageFromError(
   options?: {
     messages?: Message[]
     messagesForAPI?: (UserMessage | AssistantMessage)[]
+    /** Window this request was budgeted against; enables the 413 fallback. */
+    contextWindow?: number
+    /** Endpoint the request went to; scopes the learned limit. */
+    endpoint?: string
+    /** Official endpoints never get the proportional 413 downscale. */
+    isOfficialEndpoint?: boolean
   },
 ): AssistantMessage {
   // Check for SDK timeout errors
@@ -690,7 +806,34 @@ export function getAssistantMessageFromError(
   const overflow = detectContextOverflowError(error)
   if (overflow) {
     if (overflow.limit !== undefined) {
-      recordObservedContextLimit(model, overflow.limit)
+      recordObservedContextLimit(model, overflow.limit, {
+        endpoint: options?.endpoint,
+      })
+      logForDebugging(
+        `[overflow] model window exceeded for ${model}: learned limit ${overflow.limit}`,
+        { level: 'warn' },
+      )
+    } else if (
+      overflow.kind === 'request_body' &&
+      !options?.isOfficialEndpoint &&
+      options?.contextWindow !== undefined
+    ) {
+      // No window in the message and no model wording: the proxy rejected the
+      // body. Downscale once per turn instead of re-sending the same payload.
+      const next = recordProvisionalOverflowLimit(
+        model,
+        options.contextWindow,
+        options.endpoint,
+      )
+      logForDebugging(
+        `[overflow] request body rejected (413) for ${model}: provisional window ${next ?? 'unchanged'} (was ${options.contextWindow})`,
+        { level: 'warn' },
+      )
+    } else {
+      logForDebugging(
+        `[overflow] ${overflow.kind} overflow for ${model} without a parseable window`,
+        { level: 'warn' },
+      )
     }
     return createPromptTooLongErrorMessage(overflow.detail)
   }
