@@ -187,9 +187,21 @@ type DispatchState = {
   armed: boolean
   used: number
   max: number
+  /**
+   * Whether the request currently being sent is itself long-context. Only
+   * those sends cost a full prefill, so only they consume the budget; small
+   * tool-loop follow-ups after a compaction must not drain it (2026-12-10
+   * 真机：262k 窗口压缩后 main + 两次 tool 回环被计成 3/3，正常回合直接报错).
+   */
+  currentIsLong: boolean
 }
 
-const state: DispatchState = { armed: false, used: 0, max: 0 }
+const state: DispatchState = {
+  armed: false,
+  used: 0,
+  max: 0,
+  currentIsLong: false,
+}
 
 function resolveMaxDispatches(env: NodeJS.ProcessEnv = process.env): number {
   return (
@@ -203,6 +215,19 @@ export function resetLongContextDispatchBudget(): void {
   state.armed = false
   state.used = 0
   state.max = 0
+  state.currentIsLong = false
+}
+
+/**
+ * Record whether the next send is long-context. Called next to the budget
+ * computation so retries share the same classification.
+ */
+function noteDispatchInput(estimatedInput: number): boolean {
+  const isLong =
+    Number.isFinite(estimatedInput) &&
+    estimatedInput >= LONG_CONTEXT_INPUT_THRESHOLD
+  state.currentIsLong = isLong
+  return isLong
 }
 
 /**
@@ -215,12 +240,10 @@ export function armLongContextDispatchBudget(options: {
   isSelfHosted: boolean
   env?: NodeJS.ProcessEnv
 }): void {
+  const isLong = noteDispatchInput(options.estimatedInput)
   if (state.armed) return
   if (!options.isSelfHosted) return
-  if (
-    !Number.isFinite(options.estimatedInput) ||
-    options.estimatedInput < LONG_CONTEXT_INPUT_THRESHOLD
-  ) {
+  if (!isLong) {
     return
   }
   state.armed = true
@@ -235,6 +258,7 @@ export function armLongContextDispatchBudget(options: {
  */
 export function consumeLongContextDispatch(): boolean {
   if (!state.armed) return true
+  if (!state.currentIsLong) return true
   if (state.used >= state.max) return false
   state.used++
   return true
