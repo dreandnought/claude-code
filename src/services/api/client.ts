@@ -514,6 +514,46 @@ export function attachQueueDisposeToBody(
       value: wrapped,
       configurable: true,
     })
+
+    if (!isSse) {
+      // Bun 的 Response.text()/json() 读的是 native body：body 属性被替换后，
+      // 原生读取会先把内部体标记为已用，包装流的 getReader() 随即抛
+      // "Body already used"（2026-12-09 真机：400/413 错误体全部无法解析，
+      // PTL 识别与 413 分类失效）。让非 SSE 的 text()/json() 直接消费包装流，
+      // 既保留“读完才 dispose”，也不影响直接读 res.body 的调用方。
+      const readAllText = async (): Promise<string> => {
+        const r = wrapped.getReader()
+        const dec = new TextDecoder()
+        let out = ''
+        try {
+          while (true) {
+            const { done: streamDone, value } = await r.read()
+            if (streamDone) break
+            if (value) out += dec.decode(value, { stream: true })
+          }
+          out += dec.decode()
+        } catch (err) {
+          finish()
+          throw err
+        } finally {
+          try {
+            r.releaseLock()
+          } catch {}
+        }
+        finish()
+        return out
+      }
+      Object.defineProperty(res, 'text', {
+        value: readAllText,
+        configurable: true,
+        writable: true,
+      })
+      Object.defineProperty(res, 'json', {
+        value: async (): Promise<unknown> => JSON.parse(await readAllText()),
+        configurable: true,
+        writable: true,
+      })
+    }
   } catch {
     dispose()
   }
