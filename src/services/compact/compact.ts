@@ -1671,6 +1671,20 @@ async function streamCompactSummary({
       }
 
       if (response) {
+        // A prompt-too-long summary request belongs to the caller's shrink loop
+        // (MAX_PTL_RETRIES): returning it is what makes the next attempt send a
+        // smaller input. Throwing here ends compaction with zero progress —
+        // exactly the shape of the 2026-12-11 5-turn failure, where the fork
+        // path had already fallen back and the fallback then threw the same
+        // PTL away twice.
+        if (
+          response.isApiErrorMessage &&
+          (getAssistantMessageText(response) ?? '').startsWith(
+            PROMPT_TOO_LONG_ERROR_MESSAGE,
+          )
+        ) {
+          return response
+        }
         // An API error message is not a summary. Accepting it replaces the
         // conversation with the error text and poisons every later turn.
         if (response.isApiErrorMessage) {
