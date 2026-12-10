@@ -13,6 +13,8 @@ import {
   clearObservedContextLimits,
 } from '../../utils/contextLimitOverride.js'
 import { formatTokens } from '../../utils/format.js'
+import { getAPIProvider } from '../../utils/model/providers.js'
+import { resolveOpenAIModel } from '@ant/model-provider'
 import { getMessagesAfterCompactBoundary } from '../../utils/messages.js'
 import { getSourceDisplayName } from '../../utils/settings/constants.js'
 import { plural } from '../../utils/stringUtils.js'
@@ -93,7 +95,15 @@ export async function call(
           'Cleared every learned context limit (memory and project cache).',
       }
     }
-    const model = context.options.mainLoopModel
+    const sessionModel = context.options.mainLoopModel
+    // P2-5: learning stores the *upstream* model key on the OpenAI channel
+    // (e.g. qwen3827, not claude-sonnet-4-6). Clearing with the session alias
+    // matched nothing but still reported success, leaving the stale limit in
+    // memory and on disk.
+    const model =
+      getAPIProvider() === 'openai'
+        ? resolveOpenAIModel(sessionModel)
+        : sessionModel
     clearObservedContextLimitForScope(model)
     return {
       type: 'text' as const,
