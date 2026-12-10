@@ -1015,8 +1015,16 @@ export async function analyzeContextUsage(
     permissionMode: (await getToolPermissionContext()).mode,
     mainLoopModel: model,
   })
-  // Get context window size
-  const contextWindow = getContextWindowForModel(runtimeModel, getSdkBetas())
+  // P2-1: the request is budgeted against the upstream model on the OpenAI
+  // channel, so the window this panel displays (and every percentage derived
+  // from it) must use that same model key. Using the session alias here made
+  // `/context` show the env-declared 220k while the request was actually
+  // budgeting against a learned 128k window.
+  const windowModel =
+    getAPIProvider() === 'openai'
+      ? resolveOpenAIModel(runtimeModel)
+      : runtimeModel
+  const contextWindow = getContextWindowForModel(windowModel, getSdkBetas())
 
   // Build the effective system prompt using the shared utility
   const defaultSystemPrompt = await getSystemPrompt(tools, runtimeModel)
@@ -1085,7 +1093,8 @@ export async function analyzeContextUsage(
   // Check if autocompact is enabled and calculate threshold
   const isAutoCompact = isAutoCompactEnabled()
   const autoCompactThreshold = isAutoCompact
-    ? getEffectiveContextWindowSize(model) - getAutocompactBufferTokens(model)
+    ? getEffectiveContextWindowSize(windowModel) -
+      getAutocompactBufferTokens(windowModel)
     : undefined
 
   // Create categories
