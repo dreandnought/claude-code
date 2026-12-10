@@ -500,6 +500,13 @@ async function* queryLoop(
     // reactive attempt before the post-stream path ever runs.
     let hasAttemptedReactiveCompact = state.hasAttemptedReactiveCompact
 
+    // Compaction's own API calls (the summarizer fork, session-memory rollup)
+    // must never trigger another compaction. A prompt-too-long there belongs to
+    // the caller's bounded shrink/retry loop — recovering it here nests a
+    // compact inside a compact, and each level re-appends the summary prompt.
+    const isCompactionQuery =
+      querySource === 'compact' || querySource === 'session_memory'
+
     // Skill discovery prefetch — per-iteration (uses findWritePivot guard
     // that returns early on non-write iterations). Discovery runs while the
     // model streams and tools execute; awaited post-tools alongside the
@@ -1186,7 +1193,14 @@ async function* queryLoop(
                 withheld = true
               }
             }
-            if (reactiveCompact?.isWithheldPromptTooLong(message as Message)) {
+            // Compaction's own queries (the summarizer fork) must NOT withhold
+            // prompt-too-long: the withheld error is what triggers reactive
+            // compaction, so withholding here nests one compact inside another.
+            // The error has to reach compactConversation's bounded shrink loop.
+            if (
+              !isCompactionQuery &&
+              reactiveCompact?.isWithheldPromptTooLong(message as Message)
+            ) {
               withheld = true
             }
             if (
@@ -1497,6 +1511,14 @@ async function* queryLoop(
       const isWithheldMedia =
         mediaRecoveryEnabled &&
         reactiveCompact?.isWithheldMediaSizeError(lastMessage as Message)
+      // Compaction's summary request is over the window too. Surface the error
+      // to compactConversation instead of compacting again — its shrink loop
+      // (MAX_PTL_RETRIES) owns this case, and a nested reactive compact here
+      // recurses one level per retry.
+      if (isCompactionQuery && isWithheld413) {
+        yield lastMessage!
+        return { reason: 'prompt_too_long' }
+      }
       if (isWithheld413) {
         // First: drain all staged context-collapses. Gated on the PREVIOUS
         // transition not being collapse_drain_retry — if we already drained

@@ -65,11 +65,15 @@ export const tryReactiveCompact: (params: {
   cacheSafeParams: Record<string, unknown>
 }) => Promise<CompactionResult | null> = async ({
   hasAttempted,
+  querySource,
   aborted,
   messages,
   cacheSafeParams,
 }) => {
   if (hasAttempted || aborted) return null
+  // Never compact from inside a compaction: the summarizer's own PTL is the
+  // caller's shrink-loop signal, not a new recovery opportunity.
+  if (querySource === 'compact' || querySource === 'session_memory') return null
   const params = cacheSafeParams as unknown as CacheSafeParams
   try {
     const result = await compactConversation(

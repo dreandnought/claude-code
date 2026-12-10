@@ -1489,7 +1489,16 @@ async function streamCompactSummary({
         // messages. Without this check, an aborted compact "succeeds" with
         // "Request was aborted." as the summary — the text doesn't start with
         // "API Error" so the caller's startsWithApiErrorPrefix guard misses it.
-        if (assistantMsg && assistantText && !assistantMsg.isApiErrorMessage) {
+        if (
+          assistantMsg &&
+          assistantText &&
+          // A prompt-too-long summary request is returned as a synthetic API
+          // error message on purpose: the caller's loop shrinks the input and
+          // retries. Swallowing it here sends the fallback path into the same
+          // wall and hides the only signal that can make progress.
+          (!assistantMsg.isApiErrorMessage ||
+            assistantText.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE))
+        ) {
           // Skip success logging for PTL error text — it's returned so the
           // caller's retry loop catches it, but it's not a successful summary.
           if (!assistantText.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE)) {
