@@ -329,6 +329,17 @@ function shrinkForRetry(params: {
   if (!summaryTruncated && ptlResponse) {
     const tokenGap = getPromptTooLongTokenGap(ptlResponse)
     if (tokenGap !== undefined) {
+      // A server-reported gap that is negligible against the payload means the
+      // endpoint tokenizer runs hotter than our chars/4 estimate (vLLM + Qwen
+      // regularly bills ~6% more on dense text). Dropping just `tokenGap`
+      // tokens re-sends essentially the same request, so every retry fails
+      // again until MAX_PTL_RETRIES. In that case shrink proportionally.
+      const estimated = roughTokenCountEstimationForMessages(
+        messages as Parameters<typeof roughTokenCountEstimationForMessages>[0],
+      )
+      if (tokenGap * 50 < estimated) {
+        return truncateHeadToTokenBudget(messages, retryBudget)
+      }
       return truncateHeadForPTLRetry(messages, ptlResponse)
     }
   }
