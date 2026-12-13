@@ -109,6 +109,7 @@ import {
   queryModelWithStreaming,
 } from '../api/claude.js'
 import {
+  createPromptTooLongErrorMessage,
   getPromptTooLongTokenGap,
   PROMPT_TOO_LONG_ERROR_MESSAGE,
   startsWithApiErrorPrefix,
@@ -118,6 +119,7 @@ import { getRetryDelay } from '../api/withRetry.js'
 import { logPermissionContextForAnts } from '../internalLogging.js'
 import {
   roughTokenCountEstimation,
+  roughTokenCountEstimationForMessage,
   roughTokenCountEstimationForMessages,
 } from '../tokenEstimation.js'
 import type { SDKStatus } from '../../entrypoints/agentSdkTypes.js'
@@ -235,6 +237,138 @@ export const ERROR_MESSAGE_NOT_ENOUGH_MESSAGES =
   'Not enough messages to compact. Send a few more messages first, then try again.'
 const MAX_PTL_RETRIES = 3
 const PTL_RETRY_MARKER = '[earlier conversation truncated for compaction retry]'
+const TOOL_RESULT_OMITTED_MARKER =
+  '[tool output omitted to fit the compaction window]'
+
+type ToolResultStub = {
+  messageIndex: number
+  blockIndex: number
+  tokens: number
+}
+
+function estimateToolResultBlockTokens(block: unknown): number {
+  return roughTokenCountEstimationForMessage({
+    type: 'user',
+    message: { content: [block] },
+  })
+}
+
+function estimateMessages(messages: Message[]): number {
+  return roughTokenCountEstimationForMessages(
+    messages as Parameters<typeof roughTokenCountEstimationForMessages>[0],
+  )
+}
+
+/**
+ * Last-resort shrink for an input that cannot lose whole API rounds.
+ *
+ * A single agentic round (16 parallel Reads → one huge tool_result message) is
+ * one group, so `groupMessagesByApiRound`-based truncation has nothing to drop
+ * and compaction gives up while the request is still over the window. Replace
+ * tool_result payloads with a short marker instead: oldest first, largest
+ * first within one message, until the estimate fits. The tool_use block and
+ * the tool_result id are kept, so the request stays API-valid — only the
+ * payload is elided. The newest result keeps its payload when possible so the
+ * summarizer still sees what the agent did last.
+ */
+function stripToolResultsToBudget(
+  messages: Message[],
+  budgetTokens: number,
+): Message[] | null {
+  const stubs: ToolResultStub[] = []
+  messages.forEach((msg, messageIndex) => {
+    if (msg.type !== 'user') return
+    const content = msg.message?.content
+    if (!Array.isArray(content)) return
+    content.forEach((block, blockIndex) => {
+      if (
+        typeof block === 'object' &&
+        block !== null &&
+        (block as { type?: unknown }).type === 'tool_result'
+      ) {
+        stubs.push({
+          messageIndex,
+          blockIndex,
+          tokens: estimateToolResultBlockTokens(block),
+        })
+      }
+    })
+  })
+
+  const total = estimateMessages(messages)
+  if (total <= budgetTokens) return messages
+  if (stubs.length === 0) return null
+
+  const markerTokens = estimateToolResultBlockTokens({
+    type: 'tool_result',
+    content: TOOL_RESULT_OMITTED_MARKER,
+  })
+
+  const newest = stubs[stubs.length - 1]
+  const removable = stubs
+    .filter(stub => stub !== newest)
+    .sort((a, b) => a.messageIndex - b.messageIndex || b.tokens - a.tokens)
+
+  const replacements = new Map<number, Map<number, string>>()
+  const setReplacement = (stub: ToolResultStub, text: string) => {
+    const perMessage = replacements.get(stub.messageIndex) ?? new Map()
+    perMessage.set(stub.blockIndex, text)
+    replacements.set(stub.messageIndex, perMessage)
+  }
+
+  let projected = total
+  for (const stub of removable) {
+    if (projected <= budgetTokens) break
+    setReplacement(stub, TOOL_RESULT_OMITTED_MARKER)
+    projected -= Math.max(1, stub.tokens - markerTokens)
+  }
+
+  // The newest result alone can still overflow (one Read of a huge file).
+  // Keep a prefix of its text, tightening until the estimate fits.
+  if (projected > budgetTokens) {
+    const newestContent = messages[newest.messageIndex]?.message?.content
+    const newestBlock = Array.isArray(newestContent)
+      ? (newestContent[newest.blockIndex] as { content?: unknown })
+      : undefined
+    const text = newestBlock?.content
+    if (typeof text === 'string') {
+      const available = Math.max(0, newest.tokens - (projected - budgetTokens))
+      let keepChars = Math.floor(available * 4)
+      let clipped = text.slice(0, keepChars) + '\n' + TOOL_RESULT_OMITTED_MARKER
+      while (
+        keepChars > 0 &&
+        estimateToolResultBlockTokens({
+          type: 'tool_result',
+          content: clipped,
+        }) > available
+      ) {
+        keepChars = Math.floor(keepChars / 2)
+        clipped = text.slice(0, keepChars) + '\n' + TOOL_RESULT_OMITTED_MARKER
+      }
+      setReplacement(newest, clipped)
+    }
+  }
+
+  if (replacements.size === 0) return null
+  return messages.map((msg, messageIndex) => {
+    const perMessage = replacements.get(messageIndex)
+    if (!perMessage || msg.type !== 'user') return msg
+    const content = msg.message?.content
+    if (!Array.isArray(content)) return msg
+    const nextContent = content.map((block, blockIndex) => {
+      const replacement = perMessage.get(blockIndex)
+      if (replacement === undefined) return block
+      return {
+        ...(block as unknown as Record<string, unknown>),
+        content: replacement,
+      }
+    })
+    return {
+      ...msg,
+      message: { ...msg.message, content: nextContent },
+    } as unknown as Message
+  })
+}
 
 /**
  * Drops the oldest API-round groups from messages until tokenGap is covered.
@@ -264,7 +398,17 @@ export function truncateHeadForPTLRetry(
       : messages
 
   const groups = groupMessagesByApiRound(input)
-  if (groups.length < 2) return null
+  if (groups.length < 2) {
+    // Single API round (e.g. 16 parallel Reads answered in one message):
+    // nothing to drop at round granularity, so elide tool_result payloads.
+    const total = estimateMessages(input)
+    const tokenGap = getPromptTooLongTokenGap(ptlResponse)
+    const target =
+      tokenGap !== undefined
+        ? Math.max(0, total - tokenGap)
+        : Math.floor(total * 0.8)
+    return stripToolResultsToBudget(input, target)
+  }
 
   const tokenGap = getPromptTooLongTokenGap(ptlResponse)
   let dropCount: number
@@ -387,15 +531,18 @@ export function truncateHeadToTokenBudget(
       : messages
 
   const groups = groupMessagesByApiRound(input)
-  if (groups.length < 2) return null
+  const total = estimateMessages(input)
+  if (total <= budgetTokens) return messages
+  if (groups.length < 2) {
+    // Single API round: drop tool_result payloads instead of whole rounds.
+    return stripToolResultsToBudget(input, budgetTokens)
+  }
 
   const groupTokens = groups.map(g =>
     roughTokenCountEstimationForMessages(
       g as Parameters<typeof roughTokenCountEstimationForMessages>[0],
     ),
   )
-  const total = groupTokens.reduce((sum, t) => sum + t, 0)
-  if (total <= budgetTokens) return messages
 
   const excess = total - budgetTokens
   let acc = 0
@@ -411,13 +558,19 @@ export function truncateHeadToTokenBudget(
   if (dropCount < 1) return null
 
   const sliced = groups.slice(dropCount).flat()
-  if (sliced[0]?.type === 'assistant') {
-    return [
-      createUserMessage({ content: PTL_RETRY_MARKER, isMeta: true }),
-      ...sliced,
-    ]
+  const result =
+    sliced[0]?.type === 'assistant'
+      ? [
+          createUserMessage({ content: PTL_RETRY_MARKER, isMeta: true }),
+          ...sliced,
+        ]
+      : sliced
+  if (estimateMessages(result) <= budgetTokens) {
+    return result
   }
-  return sliced
+  // The kept rounds still overflow (a single giant round was kept): elide its
+  // tool_result payloads before sending.
+  return stripToolResultsToBudget(result, budgetTokens) ?? result
 }
 
 /**
@@ -452,6 +605,12 @@ export const ERROR_MESSAGE_INCOMPLETE_RESPONSE =
  * conversation, so the request is truncated down before sending instead.
  */
 export const MIN_COMPACT_SUMMARY_TOKENS = 8_192
+
+/**
+ * Room reserved for the fallback summarizer's own system prompt and tools.
+ * `messages` alone is not the whole payload sent to the API.
+ */
+const COMPACT_FALLBACK_PAYLOAD_RESERVE_TOKENS = 2_048
 
 /** Headroom kept inside the window when sizing the summarizer's input. */
 const COMPACT_INPUT_SAFETY_BUFFER_TOKENS = 1_024
@@ -1591,14 +1750,48 @@ async function streamCompactSummary({
           )
         : [FileReadTool]
 
+      // P1-B: the forked path shares the main thread's system prompt + tools
+      // and can be refused by the pre-dispatch gate, while this fallback sends
+      // `messages` alone. Gate the fallback with the same estimate so a payload
+      // that cannot fit is shrunk (or refused) *before* it burns a full-context
+      // round trip on a 400.
+      const fallbackSource = stripReinjectedAttachments([
+        ...getMessagesAfterCompactBoundary(messages),
+        summaryRequest,
+      ])
+      const fallbackBudget =
+        getCompactInputBudgetTokens(context.options.mainLoopModel) -
+        COMPACT_FALLBACK_PAYLOAD_RESERVE_TOKENS
+      let fallbackMessages = fallbackSource
+      if (estimateMessages(fallbackMessages) > fallbackBudget) {
+        const fitted = truncateHeadToTokenBudget(
+          fallbackMessages,
+          fallbackBudget,
+        )
+        if (!fitted) {
+          logForDebugging(
+            'Compact fallback: input over budget and not shrinkable; not sending',
+            { level: 'warn' },
+          )
+          return createPromptTooLongErrorMessage(
+            'compaction input exceeds the context window and cannot be shrunk',
+          )
+        }
+        fallbackMessages = fitted
+      }
+      if (estimateMessages(fallbackMessages) > fallbackBudget) {
+        logForDebugging(
+          'Compact fallback: input still over budget after shrink; not sending',
+          { level: 'warn' },
+        )
+        return createPromptTooLongErrorMessage(
+          'compaction input exceeds the context window and cannot be shrunk',
+        )
+      }
+
       const streamingGen = queryModelWithStreaming({
         messages: normalizeMessagesForAPI(
-          stripImagesFromMessages(
-            stripReinjectedAttachments([
-              ...getMessagesAfterCompactBoundary(messages),
-              summaryRequest,
-            ]),
-          ),
+          stripImagesFromMessages(fallbackMessages),
           context.options.tools,
         ),
         systemPrompt: asSystemPrompt([
