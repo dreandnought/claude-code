@@ -14,6 +14,7 @@ import { isEnvTruthy } from '../../utils/envUtils.js'
 import { hasExactErrorMessage } from '../../utils/errors.js'
 import type { CacheSafeParams } from '../../utils/forkedAgent.js'
 import { logError } from '../../utils/log.js'
+import { getUpstreamModelName } from '../../utils/model/upstreamModel.js'
 import {
   tokenCountWithEstimation,
   contextTokenCountWithFallback,
@@ -362,7 +363,12 @@ export async function autoCompactIfNeeded(
     return { wasCompacted: false }
   }
 
-  const model = toolUseContext.options.mainLoopModel
+  // Thresholds must be resolved against the model the request is budgeted
+  // against: on the OpenAI channel the session alias (e.g. claude-sonnet-4-6)
+  // is mapped to an upstream model, and learned windows are stored under that
+  // upstream key. Using the alias here made the budget_starved recovery a
+  // no-op (context.ts falls back to the 200k default, threshold never fires).
+  const model = getUpstreamModelName(toolUseContext.options.mainLoopModel)
   const shouldCompact = options?.force
     ? querySource !== 'compact' && querySource !== 'session_memory'
     : await shouldAutoCompact(
