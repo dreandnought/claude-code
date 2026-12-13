@@ -200,6 +200,30 @@ describe('long-context dispatch budget', () => {
     })
     expect(getLongContextDispatchState().used).toBe(1)
   })
+
+  test('small follow-up sends do not consume the long-context budget', () => {
+    armLongContextDispatchBudget({
+      estimatedInput: 150_000,
+      isSelfHosted: true,
+    })
+    expect(consumeLongContextDispatch()).toBe(true)
+    // Post-compaction tool-loop sends are small: they must not drain the pool.
+    armLongContextDispatchBudget({
+      estimatedInput: 20_000,
+      isSelfHosted: true,
+    })
+    for (let i = 0; i < 10; i++) {
+      expect(consumeLongContextDispatch()).toBe(true)
+    }
+    expect(getLongContextDispatchState().used).toBe(1)
+    // A later genuinely long send consumes again.
+    armLongContextDispatchBudget({
+      estimatedInput: 150_000,
+      isSelfHosted: true,
+    })
+    expect(consumeLongContextDispatch()).toBe(true)
+    expect(getLongContextDispatchState().used).toBe(2)
+  })
 })
 
 describe('withRetry under the long-context dispatch budget', () => {

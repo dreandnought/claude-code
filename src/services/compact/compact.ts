@@ -64,6 +64,7 @@ import {
   executePreCompactHooks,
 } from '../../utils/hooks.js'
 import { logError } from '../../utils/log.js'
+import { getUpstreamModelName } from '../../utils/model/upstreamModel.js'
 import { MEMORY_TYPE_VALUES } from '../../utils/memory/types.js'
 import {
   createCompactBoundaryMessage,
@@ -109,6 +110,7 @@ import {
   queryModelWithStreaming,
 } from '../api/claude.js'
 import {
+  createPromptTooLongErrorMessage,
   getPromptTooLongTokenGap,
   PROMPT_TOO_LONG_ERROR_MESSAGE,
   startsWithApiErrorPrefix,
@@ -118,6 +120,7 @@ import { getRetryDelay } from '../api/withRetry.js'
 import { logPermissionContextForAnts } from '../internalLogging.js'
 import {
   roughTokenCountEstimation,
+  roughTokenCountEstimationForMessage,
   roughTokenCountEstimationForMessages,
 } from '../tokenEstimation.js'
 import type { SDKStatus } from '../../entrypoints/agentSdkTypes.js'
@@ -235,6 +238,200 @@ export const ERROR_MESSAGE_NOT_ENOUGH_MESSAGES =
   'Not enough messages to compact. Send a few more messages first, then try again.'
 const MAX_PTL_RETRIES = 3
 const PTL_RETRY_MARKER = '[earlier conversation truncated for compaction retry]'
+const TOOL_RESULT_OMITTED_MARKER =
+  '[tool output omitted to fit the compaction window]'
+
+type ToolResultStub = {
+  messageIndex: number
+  blockIndex: number
+  tokens: number
+}
+
+function estimateToolResultBlockTokens(block: unknown): number {
+  return roughTokenCountEstimationForMessage({
+    type: 'user',
+    message: { content: [block] },
+  })
+}
+
+function estimateMessages(messages: Message[]): number {
+  return roughTokenCountEstimationForMessages(
+    messages as Parameters<typeof roughTokenCountEstimationForMessages>[0],
+  )
+}
+
+type ToolResultReplacement = string | Array<Record<string, unknown>>
+
+/**
+ * Fit a tool_result payload into `availableTokens` by keeping a text prefix and
+ * appending the omission marker.
+ *
+ * Handles both string content and block-array content (`smooshIntoToolResult`
+ * produces arrays for image / PDF / MCP results). Non-text blocks are dropped:
+ * base64 image data is of no use to the summarizer and keeping it would defeat
+ * the budget. Returns null when even the marker alone does not fit.
+ */
+function truncateToolResultContentToTokens(
+  content: unknown,
+  availableTokens: number,
+): ToolResultReplacement | null {
+  const markerTokens = estimateToolResultBlockTokens({
+    type: 'tool_result',
+    content: TOOL_RESULT_OMITTED_MARKER,
+  })
+  if (availableTokens < markerTokens) return null
+  const budget = availableTokens - markerTokens
+
+  if (typeof content === 'string') {
+    if (budget <= 0) return TOOL_RESULT_OMITTED_MARKER
+    let keepChars = Math.floor(budget * 4)
+    let clipped =
+      content.slice(0, keepChars) + '\n' + TOOL_RESULT_OMITTED_MARKER
+    while (
+      keepChars > 0 &&
+      estimateToolResultBlockTokens({
+        type: 'tool_result',
+        content: clipped,
+      }) > availableTokens
+    ) {
+      keepChars = Math.floor(keepChars / 2)
+      clipped = content.slice(0, keepChars) + '\n' + TOOL_RESULT_OMITTED_MARKER
+    }
+    return clipped
+  }
+
+  if (!Array.isArray(content)) return TOOL_RESULT_OMITTED_MARKER
+
+  const kept: Array<Record<string, unknown>> = []
+  let remaining = budget
+  for (const child of content) {
+    if (remaining <= 0) break
+    if (
+      typeof child !== 'object' ||
+      child === null ||
+      (child as { type?: unknown }).type !== 'text' ||
+      typeof (child as { text?: unknown }).text !== 'string'
+    ) {
+      continue
+    }
+    const text = (child as { text: string }).text
+    let keepChars = Math.min(text.length, Math.floor(remaining * 4))
+    let piece = text.slice(0, keepChars)
+    while (keepChars > 0 && roughTokenCountEstimation(piece) > remaining) {
+      keepChars = Math.floor(keepChars / 2)
+      piece = text.slice(0, keepChars)
+    }
+    if (keepChars === 0) continue
+    kept.push({ ...(child as Record<string, unknown>), text: piece })
+    remaining -= roughTokenCountEstimation(piece)
+  }
+  kept.push({ type: 'text', text: TOOL_RESULT_OMITTED_MARKER })
+  return kept
+}
+
+/**
+ * Last-resort shrink for an input that cannot lose whole API rounds.
+ *
+ * A single agentic round (16 parallel Reads → one huge tool_result message) is
+ * one group, so `groupMessagesByApiRound`-based truncation has nothing to drop
+ * and compaction gives up while the request is still over the window. Replace
+ * tool_result payloads with a short marker instead: oldest first, largest
+ * first within one message, until the estimate fits. The tool_use block and
+ * the tool_result id are kept, so the request stays API-valid — only the
+ * payload is elided. The newest result keeps its payload when possible so the
+ * summarizer still sees what the agent did last.
+ */
+function stripToolResultsToBudget(
+  messages: Message[],
+  budgetTokens: number,
+): Message[] | null {
+  const stubs: ToolResultStub[] = []
+  messages.forEach((msg, messageIndex) => {
+    if (msg.type !== 'user') return
+    const content = msg.message?.content
+    if (!Array.isArray(content)) return
+    content.forEach((block, blockIndex) => {
+      if (
+        typeof block === 'object' &&
+        block !== null &&
+        (block as { type?: unknown }).type === 'tool_result'
+      ) {
+        stubs.push({
+          messageIndex,
+          blockIndex,
+          tokens: estimateToolResultBlockTokens(block),
+        })
+      }
+    })
+  })
+
+  const total = estimateMessages(messages)
+  if (total <= budgetTokens) return messages
+  if (stubs.length === 0) return null
+
+  const markerTokens = estimateToolResultBlockTokens({
+    type: 'tool_result',
+    content: TOOL_RESULT_OMITTED_MARKER,
+  })
+
+  const newest = stubs[stubs.length - 1]
+  const removable = stubs
+    .filter(stub => stub !== newest)
+    .sort((a, b) => a.messageIndex - b.messageIndex || b.tokens - a.tokens)
+
+  const replacements = new Map<number, Map<number, ToolResultReplacement>>()
+  const setReplacement = (
+    stub: ToolResultStub,
+    text: ToolResultReplacement,
+  ) => {
+    const perMessage = replacements.get(stub.messageIndex) ?? new Map()
+    perMessage.set(stub.blockIndex, text)
+    replacements.set(stub.messageIndex, perMessage)
+  }
+
+  let projected = total
+  for (const stub of removable) {
+    if (projected <= budgetTokens) break
+    setReplacement(stub, TOOL_RESULT_OMITTED_MARKER)
+    projected -= Math.max(1, stub.tokens - markerTokens)
+  }
+
+  // The newest result alone can still overflow (one Read of a huge file).
+  // Keep a prefix of its text, tightening until the estimate fits. Block-array
+  // content (image / PDF / MCP) is handled by dropping non-text blocks.
+  if (projected > budgetTokens) {
+    const newestContent = messages[newest.messageIndex]?.message?.content
+    const newestBlock = Array.isArray(newestContent)
+      ? (newestContent[newest.blockIndex] as { content?: unknown })
+      : undefined
+    const available = Math.max(0, newest.tokens - (projected - budgetTokens))
+    const clipped = truncateToolResultContentToTokens(
+      newestBlock?.content,
+      available,
+    )
+    if (clipped !== null) setReplacement(newest, clipped)
+  }
+
+  if (replacements.size === 0) return null
+  return messages.map((msg, messageIndex) => {
+    const perMessage = replacements.get(messageIndex)
+    if (!perMessage || msg.type !== 'user') return msg
+    const content = msg.message?.content
+    if (!Array.isArray(content)) return msg
+    const nextContent = content.map((block, blockIndex) => {
+      const replacement = perMessage.get(blockIndex)
+      if (replacement === undefined) return block
+      return {
+        ...(block as unknown as Record<string, unknown>),
+        content: replacement,
+      }
+    })
+    return {
+      ...msg,
+      message: { ...msg.message, content: nextContent },
+    } as unknown as Message
+  })
+}
 
 /**
  * Drops the oldest API-round groups from messages until tokenGap is covered.
@@ -264,7 +461,17 @@ export function truncateHeadForPTLRetry(
       : messages
 
   const groups = groupMessagesByApiRound(input)
-  if (groups.length < 2) return null
+  if (groups.length < 2) {
+    // Single API round (e.g. 16 parallel Reads answered in one message):
+    // nothing to drop at round granularity, so elide tool_result payloads.
+    const total = estimateMessages(input)
+    const tokenGap = getPromptTooLongTokenGap(ptlResponse)
+    const target =
+      tokenGap !== undefined
+        ? Math.max(0, total - tokenGap)
+        : Math.floor(total * 0.8)
+    return stripToolResultsToBudget(input, target)
+  }
 
   const tokenGap = getPromptTooLongTokenGap(ptlResponse)
   let dropCount: number
@@ -316,7 +523,7 @@ export const ERROR_MESSAGE_PROMPT_TOO_LONG =
  *
  * Returns null when the retry budget is exhausted or nothing can be dropped.
  */
-function shrinkForRetry(params: {
+export function shrinkForRetry(params: {
   messages: Message[]
   ptlResponse: AssistantMessage | null
   summaryTruncated: boolean
@@ -329,6 +536,23 @@ function shrinkForRetry(params: {
   if (!summaryTruncated && ptlResponse) {
     const tokenGap = getPromptTooLongTokenGap(ptlResponse)
     if (tokenGap !== undefined) {
+      // A server-reported gap that is negligible against the payload means the
+      // endpoint tokenizer runs hotter than our chars/4 estimate (vLLM + Qwen
+      // regularly bills ~6% more on dense text). Dropping just `tokenGap`
+      // tokens re-sends essentially the same request, so every retry fails
+      // again until MAX_PTL_RETRIES. In that case shrink proportionally.
+      const estimated = roughTokenCountEstimationForMessages(
+        messages as Parameters<typeof roughTokenCountEstimationForMessages>[0],
+      )
+      if (tokenGap * 50 < estimated) {
+        const proportional = truncateHeadToTokenBudget(messages, retryBudget)
+        if (proportional && proportional !== messages) return proportional
+        // The budget shrink made no progress: messages already fit
+        // retryBudget and the overflow comes from system/tools or estimator
+        // bias. Fall back to dropping at least one API round instead of
+        // treating the first retry as exhausted.
+        return truncateHeadForPTLRetry(messages, ptlResponse)
+      }
       return truncateHeadForPTLRetry(messages, ptlResponse)
     }
   }
@@ -376,15 +600,18 @@ export function truncateHeadToTokenBudget(
       : messages
 
   const groups = groupMessagesByApiRound(input)
-  if (groups.length < 2) return null
+  const total = estimateMessages(input)
+  if (total <= budgetTokens) return messages
+  if (groups.length < 2) {
+    // Single API round: drop tool_result payloads instead of whole rounds.
+    return stripToolResultsToBudget(input, budgetTokens)
+  }
 
   const groupTokens = groups.map(g =>
     roughTokenCountEstimationForMessages(
       g as Parameters<typeof roughTokenCountEstimationForMessages>[0],
     ),
   )
-  const total = groupTokens.reduce((sum, t) => sum + t, 0)
-  if (total <= budgetTokens) return messages
 
   const excess = total - budgetTokens
   let acc = 0
@@ -400,13 +627,19 @@ export function truncateHeadToTokenBudget(
   if (dropCount < 1) return null
 
   const sliced = groups.slice(dropCount).flat()
-  if (sliced[0]?.type === 'assistant') {
-    return [
-      createUserMessage({ content: PTL_RETRY_MARKER, isMeta: true }),
-      ...sliced,
-    ]
+  const result =
+    sliced[0]?.type === 'assistant'
+      ? [
+          createUserMessage({ content: PTL_RETRY_MARKER, isMeta: true }),
+          ...sliced,
+        ]
+      : sliced
+  if (estimateMessages(result) <= budgetTokens) {
+    return result
   }
-  return sliced
+  // The kept rounds still overflow (a single giant round was kept): elide its
+  // tool_result payloads before sending.
+  return stripToolResultsToBudget(result, budgetTokens) ?? result
 }
 
 /**
@@ -426,7 +659,7 @@ export function getCompactInputBudgetTokens(
   const betas =
     options === undefined ? getSdkBetas() : (options.betas ?? undefined)
   return (
-    getContextWindowForModel(model, betas) -
+    getContextWindowForModel(getUpstreamModelName(model), betas) -
     COMPACT_INPUT_SAFETY_BUFFER_TOKENS -
     minSummaryTokens
   )
@@ -441,6 +674,12 @@ export const ERROR_MESSAGE_INCOMPLETE_RESPONSE =
  * conversation, so the request is truncated down before sending instead.
  */
 export const MIN_COMPACT_SUMMARY_TOKENS = 8_192
+
+/**
+ * Room reserved for the fallback summarizer's own system prompt and tools.
+ * `messages` alone is not the whole payload sent to the API.
+ */
+const COMPACT_FALLBACK_PAYLOAD_RESERVE_TOKENS = 2_048
 
 /** Headroom kept inside the window when sizing the summarizer's input. */
 const COMPACT_INPUT_SAFETY_BUFFER_TOKENS = 1_024
@@ -1489,7 +1728,16 @@ async function streamCompactSummary({
         // messages. Without this check, an aborted compact "succeeds" with
         // "Request was aborted." as the summary — the text doesn't start with
         // "API Error" so the caller's startsWithApiErrorPrefix guard misses it.
-        if (assistantMsg && assistantText && !assistantMsg.isApiErrorMessage) {
+        if (
+          assistantMsg &&
+          assistantText &&
+          // A prompt-too-long summary request is returned as a synthetic API
+          // error message on purpose: the caller's loop shrinks the input and
+          // retries. Swallowing it here sends the fallback path into the same
+          // wall and hides the only signal that can make progress.
+          (!assistantMsg.isApiErrorMessage ||
+            assistantText.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE))
+        ) {
           // Skip success logging for PTL error text — it's returned so the
           // caller's retry loop catches it, but it's not a successful summary.
           if (!assistantText.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE)) {
@@ -1571,14 +1819,48 @@ async function streamCompactSummary({
           )
         : [FileReadTool]
 
+      // P1-B: the forked path shares the main thread's system prompt + tools
+      // and can be refused by the pre-dispatch gate, while this fallback sends
+      // `messages` alone. Gate the fallback with the same estimate so a payload
+      // that cannot fit is shrunk (or refused) *before* it burns a full-context
+      // round trip on a 400.
+      const fallbackSource = stripReinjectedAttachments([
+        ...getMessagesAfterCompactBoundary(messages),
+        summaryRequest,
+      ])
+      const fallbackBudget =
+        getCompactInputBudgetTokens(context.options.mainLoopModel) -
+        COMPACT_FALLBACK_PAYLOAD_RESERVE_TOKENS
+      let fallbackMessages = fallbackSource
+      if (estimateMessages(fallbackMessages) > fallbackBudget) {
+        const fitted = truncateHeadToTokenBudget(
+          fallbackMessages,
+          fallbackBudget,
+        )
+        if (!fitted) {
+          logForDebugging(
+            'Compact fallback: input over budget and not shrinkable; not sending',
+            { level: 'warn' },
+          )
+          return createPromptTooLongErrorMessage(
+            'compaction input exceeds the context window and cannot be shrunk',
+          )
+        }
+        fallbackMessages = fitted
+      }
+      if (estimateMessages(fallbackMessages) > fallbackBudget) {
+        logForDebugging(
+          'Compact fallback: input still over budget after shrink; not sending',
+          { level: 'warn' },
+        )
+        return createPromptTooLongErrorMessage(
+          'compaction input exceeds the context window and cannot be shrunk',
+        )
+      }
+
       const streamingGen = queryModelWithStreaming({
         messages: normalizeMessagesForAPI(
-          stripImagesFromMessages(
-            stripReinjectedAttachments([
-              ...getMessagesAfterCompactBoundary(messages),
-              summaryRequest,
-            ]),
-          ),
+          stripImagesFromMessages(fallbackMessages),
           context.options.tools,
         ),
         systemPrompt: asSystemPrompt([
@@ -1651,6 +1933,20 @@ async function streamCompactSummary({
       }
 
       if (response) {
+        // A prompt-too-long summary request belongs to the caller's shrink loop
+        // (MAX_PTL_RETRIES): returning it is what makes the next attempt send a
+        // smaller input. Throwing here ends compaction with zero progress —
+        // exactly the shape of the 2026-12-11 5-turn failure, where the fork
+        // path had already fallen back and the fallback then threw the same
+        // PTL away twice.
+        if (
+          response.isApiErrorMessage &&
+          (getAssistantMessageText(response) ?? '').startsWith(
+            PROMPT_TOO_LONG_ERROR_MESSAGE,
+          )
+        ) {
+          return response
+        }
         // An API error message is not a summary. Accepting it replaces the
         // conversation with the error text and poisons every later turn.
         if (response.isApiErrorMessage) {

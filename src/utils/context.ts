@@ -126,6 +126,23 @@ function resolveContextWindow(
   model: string,
   betas?: string[],
 ): { window: number; source: ContextWindowSource } {
+  // 0) Explicit env declaration is the operator's strongest signal. It must
+  //    win over both the settings map and the window self-calibrated from
+  //    /v1/models — otherwise a 220k deployment tested against a 262k server
+  //    silently budgets 262k, and there is no way to reproduce a specific
+  //    window from the outside.
+  const envWindow = parseInt(
+    process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS ?? '',
+    10,
+  )
+  if (Number.isFinite(envWindow) && envWindow > 0) {
+    const cap = getSettingsMaxContextCap()
+    if (cap !== undefined && cap < envWindow) {
+      return { window: cap, source: 'settings-cap' }
+    }
+    return { window: envWindow, source: 'env' }
+  }
+
   // 1) Per-model override from settings.json / observed server limit.
   //    Both are "what the endpoint really has", so take the most restrictive.
   const configured = getSettingsContextWindowOverride(model)
@@ -148,17 +165,7 @@ function resolveContextWindow(
     source = 'observed'
   } else {
     window = resolveContextWindowRaw(model, betas)
-    const envOverride = parseInt(
-      process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS ?? '',
-      10,
-    )
-    if (
-      Number.isFinite(envOverride) &&
-      envOverride > 0 &&
-      window === envOverride
-    ) {
-      source = 'env'
-    } else if (window === MODEL_CONTEXT_WINDOW_DEFAULT) {
+    if (window === MODEL_CONTEXT_WINDOW_DEFAULT) {
       source = 'default'
     } else {
       source = 'model'
@@ -415,16 +422,8 @@ export function formatBudgetStarvationMessage(budget: RequestBudget): string {
 }
 
 function resolveContextWindowRaw(model: string, betas?: string[]): number {
-  // Allow override via environment variable (available to everyone; the old
-  // USER_TYPE=ant gate is intentionally removed so third-party users can cap
-  // the effective window too). This takes precedence over all detection below.
-  if (process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS) {
-    const override = parseInt(process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, 10)
-    if (!isNaN(override) && override > 0) {
-      return override
-    }
-  }
-
+  // CLAUDE_CODE_MAX_CONTEXT_TOKENS is handled in resolveContextWindow() before
+  // the settings map and observed limits, so it never reaches this function.
   // [1m] suffix — explicit client-side opt-in, respected over all detection
   if (has1mContext(model)) {
     return 1_000_000
