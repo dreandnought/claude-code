@@ -64,6 +64,7 @@ import {
   executePreCompactHooks,
 } from '../../utils/hooks.js'
 import { logError } from '../../utils/log.js'
+import { getUpstreamModelName } from '../../utils/model/upstreamModel.js'
 import { MEMORY_TYPE_VALUES } from '../../utils/memory/types.js'
 import {
   createCompactBoundaryMessage,
@@ -259,6 +260,75 @@ function estimateMessages(messages: Message[]): number {
   )
 }
 
+type ToolResultReplacement = string | Array<Record<string, unknown>>
+
+/**
+ * Fit a tool_result payload into `availableTokens` by keeping a text prefix and
+ * appending the omission marker.
+ *
+ * Handles both string content and block-array content (`smooshIntoToolResult`
+ * produces arrays for image / PDF / MCP results). Non-text blocks are dropped:
+ * base64 image data is of no use to the summarizer and keeping it would defeat
+ * the budget. Returns null when even the marker alone does not fit.
+ */
+function truncateToolResultContentToTokens(
+  content: unknown,
+  availableTokens: number,
+): ToolResultReplacement | null {
+  const markerTokens = estimateToolResultBlockTokens({
+    type: 'tool_result',
+    content: TOOL_RESULT_OMITTED_MARKER,
+  })
+  if (availableTokens < markerTokens) return null
+  const budget = availableTokens - markerTokens
+
+  if (typeof content === 'string') {
+    if (budget <= 0) return TOOL_RESULT_OMITTED_MARKER
+    let keepChars = Math.floor(budget * 4)
+    let clipped =
+      content.slice(0, keepChars) + '\n' + TOOL_RESULT_OMITTED_MARKER
+    while (
+      keepChars > 0 &&
+      estimateToolResultBlockTokens({
+        type: 'tool_result',
+        content: clipped,
+      }) > availableTokens
+    ) {
+      keepChars = Math.floor(keepChars / 2)
+      clipped = content.slice(0, keepChars) + '\n' + TOOL_RESULT_OMITTED_MARKER
+    }
+    return clipped
+  }
+
+  if (!Array.isArray(content)) return TOOL_RESULT_OMITTED_MARKER
+
+  const kept: Array<Record<string, unknown>> = []
+  let remaining = budget
+  for (const child of content) {
+    if (remaining <= 0) break
+    if (
+      typeof child !== 'object' ||
+      child === null ||
+      (child as { type?: unknown }).type !== 'text' ||
+      typeof (child as { text?: unknown }).text !== 'string'
+    ) {
+      continue
+    }
+    const text = (child as { text: string }).text
+    let keepChars = Math.min(text.length, Math.floor(remaining * 4))
+    let piece = text.slice(0, keepChars)
+    while (keepChars > 0 && roughTokenCountEstimation(piece) > remaining) {
+      keepChars = Math.floor(keepChars / 2)
+      piece = text.slice(0, keepChars)
+    }
+    if (keepChars === 0) continue
+    kept.push({ ...(child as Record<string, unknown>), text: piece })
+    remaining -= roughTokenCountEstimation(piece)
+  }
+  kept.push({ type: 'text', text: TOOL_RESULT_OMITTED_MARKER })
+  return kept
+}
+
 /**
  * Last-resort shrink for an input that cannot lose whole API rounds.
  *
@@ -309,8 +379,11 @@ function stripToolResultsToBudget(
     .filter(stub => stub !== newest)
     .sort((a, b) => a.messageIndex - b.messageIndex || b.tokens - a.tokens)
 
-  const replacements = new Map<number, Map<number, string>>()
-  const setReplacement = (stub: ToolResultStub, text: string) => {
+  const replacements = new Map<number, Map<number, ToolResultReplacement>>()
+  const setReplacement = (
+    stub: ToolResultStub,
+    text: ToolResultReplacement,
+  ) => {
     const perMessage = replacements.get(stub.messageIndex) ?? new Map()
     perMessage.set(stub.blockIndex, text)
     replacements.set(stub.messageIndex, perMessage)
@@ -324,29 +397,19 @@ function stripToolResultsToBudget(
   }
 
   // The newest result alone can still overflow (one Read of a huge file).
-  // Keep a prefix of its text, tightening until the estimate fits.
+  // Keep a prefix of its text, tightening until the estimate fits. Block-array
+  // content (image / PDF / MCP) is handled by dropping non-text blocks.
   if (projected > budgetTokens) {
     const newestContent = messages[newest.messageIndex]?.message?.content
     const newestBlock = Array.isArray(newestContent)
       ? (newestContent[newest.blockIndex] as { content?: unknown })
       : undefined
-    const text = newestBlock?.content
-    if (typeof text === 'string') {
-      const available = Math.max(0, newest.tokens - (projected - budgetTokens))
-      let keepChars = Math.floor(available * 4)
-      let clipped = text.slice(0, keepChars) + '\n' + TOOL_RESULT_OMITTED_MARKER
-      while (
-        keepChars > 0 &&
-        estimateToolResultBlockTokens({
-          type: 'tool_result',
-          content: clipped,
-        }) > available
-      ) {
-        keepChars = Math.floor(keepChars / 2)
-        clipped = text.slice(0, keepChars) + '\n' + TOOL_RESULT_OMITTED_MARKER
-      }
-      setReplacement(newest, clipped)
-    }
+    const available = Math.max(0, newest.tokens - (projected - budgetTokens))
+    const clipped = truncateToolResultContentToTokens(
+      newestBlock?.content,
+      available,
+    )
+    if (clipped !== null) setReplacement(newest, clipped)
   }
 
   if (replacements.size === 0) return null
@@ -460,7 +523,7 @@ export const ERROR_MESSAGE_PROMPT_TOO_LONG =
  *
  * Returns null when the retry budget is exhausted or nothing can be dropped.
  */
-function shrinkForRetry(params: {
+export function shrinkForRetry(params: {
   messages: Message[]
   ptlResponse: AssistantMessage | null
   summaryTruncated: boolean
@@ -482,7 +545,13 @@ function shrinkForRetry(params: {
         messages as Parameters<typeof roughTokenCountEstimationForMessages>[0],
       )
       if (tokenGap * 50 < estimated) {
-        return truncateHeadToTokenBudget(messages, retryBudget)
+        const proportional = truncateHeadToTokenBudget(messages, retryBudget)
+        if (proportional && proportional !== messages) return proportional
+        // The budget shrink made no progress: messages already fit
+        // retryBudget and the overflow comes from system/tools or estimator
+        // bias. Fall back to dropping at least one API round instead of
+        // treating the first retry as exhausted.
+        return truncateHeadForPTLRetry(messages, ptlResponse)
       }
       return truncateHeadForPTLRetry(messages, ptlResponse)
     }
@@ -590,7 +659,7 @@ export function getCompactInputBudgetTokens(
   const betas =
     options === undefined ? getSdkBetas() : (options.betas ?? undefined)
   return (
-    getContextWindowForModel(model, betas) -
+    getContextWindowForModel(getUpstreamModelName(model), betas) -
     COMPACT_INPUT_SAFETY_BUFFER_TOKENS -
     minSummaryTokens
   )
