@@ -48,7 +48,6 @@ import {
   isPromptTooLongMessage,
   resetProvisionalOverflowDownscale,
 } from './services/api/errors.js'
-import { resetLongContextDispatchBudget } from './services/api/longContext.js'
 import { BlockingRecoveryCoordinator } from './services/compact/blockingRecovery.js'
 import { commitCompaction } from './services/compact/commit.js'
 import { logAntError, logForDebugging } from './utils/debug.js'
@@ -476,10 +475,6 @@ async function* queryLoop(
   // endpoint window to 80% at most once per user turn; a second rejection in
   // the same turn would compound 0.8^n until the session is unusable.
   resetProvisionalOverflowDownscale()
-
-  // Same for the long-context dispatch ceiling: streaming, retries and the
-  // non-streaming fallback share one budget per user turn.
-  resetLongContextDispatchBudget()
 
   // eslint-disable-next-line no-constant-condition
   while (true) {

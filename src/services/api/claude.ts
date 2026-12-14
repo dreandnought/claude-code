@@ -26,7 +26,6 @@ import {
   isFirstPartyAnthropicBaseUrl,
 } from 'src/utils/model/providers.js'
 import {
-  armLongContextDispatchBudget,
   createStreamIdleWatchdog,
   getNonstreamingFallbackTimeoutMs as getNonstreamingFallbackTimeoutMsFor,
   getStreamIdleTimeoutMs,
@@ -1709,14 +1708,6 @@ async function* queryModel(
     )
     const clampedMaxOutputTokens = budget.maxOutput
     requestBudget = budget
-
-    // A self-hosted endpoint prefills the whole prompt before the first chunk,
-    // so streaming, retries and the non-streaming fallback must share one
-    // ceiling instead of each starting its own 11-attempt chain.
-    armLongContextDispatchBudget({
-      estimatedInput: budget.estimatedInput,
-      isSelfHosted: !isFirstPartyAnthropicBaseUrl(),
-    })
 
     const hasThinking =
       thinkingConfig.type !== 'disabled' &&
