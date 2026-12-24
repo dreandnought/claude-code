@@ -87,14 +87,15 @@ export const MANUAL_COMPACT_BUFFER_TOKENS = 3_000
 // moves by well under 1 token per token of window.
 //
 //   G(E) = 15000                                    E ≤ 200000
-//          15000 + (E − 200000) × 45000 / 40000      200000 < E < 240000
-//          60000 + (E − 240000) × 30000 / 160000     240000 ≤ E < 400000
+//          15000 + (E − 200000) × 25000 / 40000      200000 < E < 240000
+//          40000 + (E − 240000) × 50000 / 160000     240000 ≤ E < 400000
 //          90000                                    E ≥ 400000
 //
-// Anchors preserved: 15k below 200k, 60k at the 260K-class effective window
-// (E = 240000), 90k from E = 400000 up.
+// Anchors: 15k at E ≤ 200k, 40k at E = 240k, and 90k at E ≥ 400k.
+// Both interpolation slopes are below 1, so P = E − reserve − G(E) is
+// monotonically non-decreasing for a fixed output reserve.
 const GROWTH_BASE_TOKENS = 15_000
-const GROWTH_MID_TOKENS = 60_000
+const GROWTH_MID_TOKENS = 40_000
 const GROWTH_MAX_TOKENS = 90_000
 const GROWTH_BASE_ANCHOR = 200_000
 const GROWTH_MID_ANCHOR = 240_000
