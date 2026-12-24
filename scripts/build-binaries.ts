@@ -6,8 +6,7 @@
  *
  *   1. bake the target platform's ripgrep into src/utils/vendor/embeddedRg.ts
  *      (base64), so the binary can extract it on first Grep/Glob call;
- *   2. run the normal `build.ts` bundle so `feature()` flags, vendor copies and
- *      the import.meta.require patch are applied exactly as in a release build;
+ *   2. run `build.ts` in standalone mode so all code is bundled into one file;
  *   3. `bun build --compile` the resulting dist/cli.js for the target platform.
  *
  * Usage: bun run scripts/build-binaries.ts [target ...]
@@ -146,7 +145,7 @@ try {
     console.log(`\n=== ${target.outfile} (${target.bunTarget}) ===`)
     bakeRipgrep(target)
 
-    run(['bun', 'run', 'build.ts'], 'bundle')
+    run(['bun', 'run', 'build.ts', '--standalone'], 'bundle')
 
     const outfile = join(OUT_DIR, target.outfile)
     rmSync(outfile, { force: true })

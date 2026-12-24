@@ -4,6 +4,7 @@ import { getMacroDefines } from './scripts/defines.ts'
 import { DEFAULT_BUILD_FEATURES } from './scripts/defines.ts'
 
 const outdir = 'dist'
+const standalone = process.argv.includes('--standalone')
 
 // Step 1: Clean output directory
 const { rmSync } = await import('fs')
@@ -15,13 +16,13 @@ const envFeatures = Object.keys(process.env)
   .map(k => k.replace('FEATURE_', ''))
 const features = [...new Set([...DEFAULT_BUILD_FEATURES, ...envFeatures])]
 
-// Step 2: Bundle with splitting
+// Step 2: Bundle with splitting for regular builds, or as one file for compile.
 const result = await Bun.build({
   entrypoints: ['src/entrypoints/cli.tsx'],
   outdir,
   target: 'bun',
-  splitting: true,
-  sourcemap: 'linked',
+  splitting: !standalone,
+  sourcemap: standalone ? 'none' : 'linked',
   define: {
     ...getMacroDefines(),
     // React production mode — eliminates _debugStack Error objects
