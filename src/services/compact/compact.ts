@@ -44,7 +44,11 @@ import {
 import { getMemoryPath } from '../../utils/config.js'
 import {
   COMPACT_MAX_OUTPUT_TOKENS,
+  formatBudgetStarvationMessage,
   getContextWindowForModel,
+  getRequestBudget,
+  MIN_USABLE_OUTPUT_TOKENS,
+  type RequestBudget,
 } from '../../utils/context.js'
 import {
   analyzeContext,
@@ -67,6 +71,7 @@ import { logError } from '../../utils/log.js'
 import { getUpstreamModelName } from '../../utils/model/upstreamModel.js'
 import { MEMORY_TYPE_VALUES } from '../../utils/memory/types.js'
 import {
+  createAssistantAPIErrorMessage,
   createCompactBoundaryMessage,
   createUserMessage,
   getAssistantMessageText,
@@ -125,6 +130,10 @@ import {
 } from '../tokenEstimation.js'
 import type { SDKStatus } from '../../entrypoints/agentSdkTypes.js'
 import { groupMessagesByApiRound } from './grouping.js'
+import {
+  isBudgetStarvedMessage,
+  OUTPUT_API_ERROR_BUDGET_STARVED,
+} from '../../utils/outputBudget.js'
 import {
   getCompactPrompt,
   getCompactUserSummaryMessage,
@@ -559,6 +568,23 @@ export function shrinkForRetry(params: {
   return truncateHeadToTokenBudget(messages, retryBudget)
 }
 
+export function shrinkSummaryForRetry(params: {
+  messages: Message[]
+  ptlResponse: AssistantMessage | null
+  summaryTruncated: boolean
+  retryBudget: number
+  attempts: number
+}): Message[] | null {
+  if (params.attempts > MAX_PTL_RETRIES) return null
+  const before = estimateMessages(params.messages)
+  let next = shrinkForRetry(params)
+  if (!next || estimateMessages(next) >= before) {
+    next = dropOldestRoundForBudget(params.messages)
+  }
+  if (!next || estimateMessages(next) >= before) return null
+  return next
+}
+
 /**
  * Did the summarizer stop because it ran out of output budget? A truncated
  * summary is not an error message, so the PTL retry loop never sees it — it
@@ -686,6 +712,84 @@ const COMPACT_INPUT_SAFETY_BUFFER_TOKENS = 1_024
 
 export const ERROR_MESSAGE_SUMMARY_TRUNCATED =
   'Compaction produced a truncated summary even after dropping the oldest history. Free some context (raise maxContextTokens or start a new session) and retry.'
+
+export const ERROR_MESSAGE_COMPACT_BUDGET_STARVED =
+  'Compaction could not fit a summary request into the context window. Free some context or raise the window limit, then retry.'
+
+const SUMMARY_FALLBACK_SYSTEM_PROMPT =
+  'You are a helpful AI assistant tasked with summarizing conversations.'
+
+function createSummaryBudgetStarvedMessage(
+  budget: RequestBudget,
+): AssistantMessage {
+  return createAssistantAPIErrorMessage({
+    content: formatBudgetStarvationMessage(budget),
+    apiError: OUTPUT_API_ERROR_BUDGET_STARVED,
+    error: 'max_output_tokens',
+  })
+}
+
+function dropOldestRoundForBudget(messages: Message[]): Message[] | null {
+  const groups = groupMessagesByApiRound(messages)
+  if (groups.length >= 2) {
+    const sliced = groups.slice(1).flat()
+    return sliced.length > 0 ? sliced : null
+  }
+  const current = estimateMessages(messages)
+  if (current <= 0) return null
+  return stripToolResultsToBudget(messages, Math.floor(current * 0.6))
+}
+
+/**
+ * Shrink a summary candidate using the same payload estimator and budget gate
+ * as dispatch. Every accepted step must strictly reduce estimated input.
+ */
+export function fitSummaryPayloadToBudget(params: {
+  messages: Message[]
+  budgetOf: (messages: Message[]) => RequestBudget
+}): { messages: Message[]; budget: RequestBudget } {
+  let current = params.messages
+  let budget = params.budgetOf(current)
+  const minOutput = Math.min(MIN_USABLE_OUTPUT_TOKENS, budget.requestedOutput)
+  const idealOutput = Math.min(
+    MIN_COMPACT_SUMMARY_TOKENS,
+    budget.requestedOutput,
+  )
+
+  for (
+    let i = 0;
+    i < 24 && (budget.starved || budget.availableOutput < idealOutput);
+    i++
+  ) {
+    const targetOutput = budget.starved ? minOutput : idealOutput
+    const targetInput = Math.max(
+      0,
+      budget.window - budget.safetyBuffer - targetOutput,
+    )
+    const excess = Math.max(1, budget.estimatedInput - targetInput)
+    const beforeEst = estimateMessages(current)
+    let next = truncateHeadToTokenBudget(
+      current,
+      Math.max(0, Math.floor(beforeEst - excess)),
+    )
+    if (!next || estimateMessages(next) >= beforeEst) {
+      next = dropOldestRoundForBudget(current)
+    }
+    if (!next) break
+
+    let nextBudget = params.budgetOf(next)
+    if (nextBudget.estimatedInput >= budget.estimatedInput) {
+      next = dropOldestRoundForBudget(current)
+      if (!next) break
+      nextBudget = params.budgetOf(next)
+      if (nextBudget.estimatedInput >= budget.estimatedInput) break
+    }
+    current = next
+    budget = nextBudget
+  }
+
+  return { messages: current, budget }
+}
 
 /**
  * The summarization call itself returned an API error. Surfacing it as a
@@ -902,8 +1006,10 @@ export async function compactConversation(
       const summaryTruncated = isTruncatedSummaryResponse(summaryResponse, {
         isSelfHosted: !isFirstPartyAnthropicBaseUrl(),
       })
+      const budgetStarved = isBudgetStarvedMessage(summaryResponse)
       if (
         !summaryTruncated &&
+        !budgetStarved &&
         !summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE)
       ) {
         break
@@ -914,9 +1020,9 @@ export async function compactConversation(
       // Each attempt tightens the target (70% of the last), because the first
       // retry may already fit the budget on paper while the server still cuts.
       const retryBudget = Math.floor(compactInputBudget * 0.7 ** ptlAttempts)
-      const truncated = shrinkForRetry({
+      const truncated = shrinkSummaryForRetry({
         messages: messagesToSummarize,
-        ptlResponse: summaryResponse,
+        ptlResponse: budgetStarved ? null : summaryResponse,
         summaryTruncated,
         retryBudget,
         attempts: ptlAttempts,
@@ -937,7 +1043,9 @@ export async function compactConversation(
         throw new Error(
           summaryTruncated
             ? ERROR_MESSAGE_SUMMARY_TRUNCATED
-            : ERROR_MESSAGE_PROMPT_TOO_LONG,
+            : budgetStarved
+              ? ERROR_MESSAGE_COMPACT_BUDGET_STARVED
+              : ERROR_MESSAGE_PROMPT_TOO_LONG,
         )
       }
       logEvent('tengu_compact_ptl_retry', {
@@ -1359,8 +1467,10 @@ export async function partialCompactConversation(
       const summaryTruncated = isTruncatedSummaryResponse(summaryResponse, {
         isSelfHosted: !isFirstPartyAnthropicBaseUrl(),
       })
+      const budgetStarved = isBudgetStarvedMessage(summaryResponse)
       if (
         !summaryTruncated &&
+        !budgetStarved &&
         !summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE)
       ) {
         break
@@ -1370,9 +1480,9 @@ export async function partialCompactConversation(
       const partialRetryBudget = Math.floor(
         partialInputBudget * 0.7 ** ptlAttempts,
       )
-      const truncated = shrinkForRetry({
+      const truncated = shrinkSummaryForRetry({
         messages: apiMessages,
-        ptlResponse: summaryResponse,
+        ptlResponse: budgetStarved ? null : summaryResponse,
         summaryTruncated,
         retryBudget: partialRetryBudget,
         attempts: ptlAttempts,
@@ -1392,7 +1502,9 @@ export async function partialCompactConversation(
         throw new Error(
           summaryTruncated
             ? ERROR_MESSAGE_SUMMARY_TRUNCATED
-            : ERROR_MESSAGE_PROMPT_TOO_LONG,
+            : budgetStarved
+              ? ERROR_MESSAGE_COMPACT_BUDGET_STARVED
+              : ERROR_MESSAGE_PROMPT_TOO_LONG,
         )
       }
       logEvent('tengu_compact_ptl_retry', {
@@ -1648,6 +1760,54 @@ export function createCompactCanUseTool(): CanUseToolFn {
   })
 }
 
+async function getCompactSummaryTools(
+  context: ToolUseContext,
+  appState: Awaited<ReturnType<ToolUseContext['getAppState']>>,
+): Promise<Tool[]> {
+  const useSearchExtraTools = await isSearchExtraToolsEnabled(
+    context.options.mainLoopModel,
+    context.options.tools,
+    async () => appState.toolPermissionContext,
+    context.options.agentDefinitions.activeAgents,
+    'compact',
+  )
+  return useSearchExtraTools
+    ? uniqBy(
+        [
+          FileReadTool,
+          SearchExtraToolsTool,
+          ...context.options.tools.filter(t => t.isMcp),
+        ],
+        'name',
+      )
+    : [FileReadTool]
+}
+
+function getFallbackSummaryBudget(
+  context: ToolUseContext,
+  messages: Message[],
+  tools: Tool[],
+): RequestBudget {
+  const model = context.options.mainLoopModel
+  const requestedOutput = Math.min(
+    COMPACT_MAX_OUTPUT_TOKENS,
+    getMaxOutputTokensForModel(model),
+  )
+  return getRequestBudget(
+    model,
+    {
+      system: asSystemPrompt([SUMMARY_FALLBACK_SYSTEM_PROMPT]),
+      messages: normalizeMessagesForAPI(
+        stripImagesFromMessages(messages),
+        tools,
+      ),
+      tools,
+    },
+    requestedOutput,
+    getSdkBetas(),
+  )
+}
+
 async function streamCompactSummary({
   messages,
   summaryRequest,
@@ -1691,7 +1851,23 @@ async function streamCompactSummary({
     : undefined
 
   try {
-    if (promptCacheSharingEnabled) {
+    const forkSourceMessages = cacheSafeParams.forkContextMessages ?? messages
+    const forkBudget = getRequestBudget(
+      context.options.mainLoopModel,
+      {
+        system: cacheSafeParams.systemPrompt,
+        messages: [...forkSourceMessages, summaryRequest],
+        tools: context.options.tools,
+      },
+      getMaxOutputTokensForModel(context.options.mainLoopModel),
+      getSdkBetas(),
+    )
+    if (promptCacheSharingEnabled && forkBudget.starved) {
+      logForDebugging(
+        `Compact fork skipped by local budget precheck: estInput=${forkBudget.estimatedInput} availableOutput=${forkBudget.availableOutput}`,
+      )
+    }
+    if (promptCacheSharingEnabled && !forkBudget.starved) {
       try {
         // DO NOT set maxOutputTokens here. The fork piggybacks on the main thread's
         // prompt cache by sending identical cache-key params (system, tools, model,
@@ -1720,6 +1896,9 @@ async function streamCompactSummary({
           },
         })
         const assistantMsg = getLastAssistantMessage(result.messages)
+        if (assistantMsg && isBudgetStarvedMessage(assistantMsg)) {
+          return assistantMsg
+        }
         const assistantText = assistantMsg
           ? getAssistantMessageText(assistantMsg)
           : null
@@ -1790,34 +1969,7 @@ async function streamCompactSummary({
       let response: AssistantMessage | undefined
       context.setResponseLength?.(() => 0)
 
-      // Check if tool search is enabled using the main loop's tools list.
-      // context.options.tools includes MCP tools merged via useMergedTools.
-      const useSearchExtraTools = await isSearchExtraToolsEnabled(
-        context.options.mainLoopModel,
-        context.options.tools,
-        async () => appState.toolPermissionContext,
-        context.options.agentDefinitions.activeAgents,
-        'compact',
-      )
-
-      // When tool search is enabled, include SearchExtraToolsTool and MCP tools. They get
-      // defer_loading: true and don't count against context - the API filters them out
-      // of system_prompt_tools before token counting (see api/token_count_api/counting.py:188
-      // and api/public_api/messages/handler.py:324).
-      // Filter MCP tools from context.options.tools (not appState.mcp.tools) so we
-      // get the permission-filtered set from useMergedTools — same source used for
-      // isSearchExtraToolsEnabled above and normalizeMessagesForAPI below.
-      // Deduplicate by name to avoid API errors when MCP tools share names with built-in tools.
-      const tools: Tool[] = useSearchExtraTools
-        ? uniqBy(
-            [
-              FileReadTool,
-              SearchExtraToolsTool,
-              ...context.options.tools.filter(t => t.isMcp),
-            ],
-            'name',
-          )
-        : [FileReadTool]
+      const tools = await getCompactSummaryTools(context, appState)
 
       // P1-B: the forked path shares the main thread's system prompt + tools
       // and can be refused by the pre-dispatch gate, while this fallback sends
@@ -1858,14 +2010,23 @@ async function streamCompactSummary({
         )
       }
 
+      // Same budget gate and estimator as queryModelWithStreaming: shrink on
+      // the local estimate first, and never dispatch a known-starved payload.
+      const localFit = fitSummaryPayloadToBudget({
+        messages: fallbackMessages,
+        budgetOf: m => getFallbackSummaryBudget(context, m, tools),
+      })
+      fallbackMessages = localFit.messages
+      if (localFit.budget.starved) {
+        return createSummaryBudgetStarvedMessage(localFit.budget)
+      }
+
       const streamingGen = queryModelWithStreaming({
         messages: normalizeMessagesForAPI(
           stripImagesFromMessages(fallbackMessages),
           context.options.tools,
         ),
-        systemPrompt: asSystemPrompt([
-          'You are a helpful AI assistant tasked with summarizing conversations.',
-        ]),
+        systemPrompt: asSystemPrompt([SUMMARY_FALLBACK_SYSTEM_PROMPT]),
         thinkingConfig: { type: 'disabled' as const },
         tools,
         signal: context.abortController.signal,
@@ -1933,6 +2094,9 @@ async function streamCompactSummary({
       }
 
       if (response) {
+        if (isBudgetStarvedMessage(response)) {
+          return response
+        }
         // A prompt-too-long summary request belongs to the caller's shrink loop
         // (MAX_PTL_RETRIES): returning it is what makes the next attempt send a
         // smaller input. Throwing here ends compaction with zero progress —

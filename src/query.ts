@@ -7,8 +7,6 @@ import type { CanUseToolFn } from './hooks/useCanUseTool.js'
 import { FallbackTriggeredError } from './services/api/withRetry.js'
 import {
   calculateTokenWarningState,
-  estimateMaxTurnGrowth,
-  getEffectiveContextWindowSize,
   isAutoCompactEnabled,
   type AutoCompactTrackingState,
 } from './services/compact/autoCompact.js'
@@ -678,20 +676,23 @@ async function* queryLoop(
     )
 
     queryCheckpoint('query_autocompact_start')
-    const { compactionResult, consecutiveFailures } = await deps.autocompact(
-      messagesForQuery,
-      toolUseContext,
-      {
-        systemPrompt,
-        userContext,
-        systemContext,
-        toolUseContext,
-        forkContextMessages: messagesForQuery,
-      },
-      querySource,
-      tracking,
-      snipTokensFreed,
-    )
+    const { compactionResult, consecutiveFailures } =
+      isAutoCompactEnabled() && !isCompactionQuery
+        ? await deps.autocompact(
+            messagesForQuery,
+            toolUseContext,
+            {
+              systemPrompt,
+              userContext,
+              systemContext,
+              toolUseContext,
+              forkContextMessages: messagesForQuery,
+            },
+            querySource,
+            tracking,
+            snipTokensFreed,
+          )
+        : { compactionResult: undefined, consecutiveFailures: undefined }
     queryCheckpoint('query_autocompact_end')
 
     if (compactionResult) {
@@ -854,8 +855,8 @@ async function* queryLoop(
     // Payload estimate (system + tools + full messages) for the case where no
     // message carries a usable server usage — an endpoint that reports no
     // input tokens would otherwise make the whole context look nearly empty
-    // and let a doomed request through. Computed once, shared by blocking,
-    // predictive compaction and autocompact.
+    // and let a doomed request through. Computed once, shared by the
+    // blocking-limit fallback checks.
     const payloadTokenEstimate = estimateTokensFromPayload({
       system: systemPrompt,
       messages: messagesForQuery,
@@ -870,6 +871,7 @@ async function* queryLoop(
       reactiveCompact?.isReactiveCompactEnabled() ?? false
     if (
       !compactionResult &&
+      !isAutoCompactEnabled() &&
       querySource !== 'compact' &&
       querySource !== 'session_memory' &&
       !collapseOwnsIt
@@ -880,6 +882,13 @@ async function* queryLoop(
         toolUseContext.options.mainLoopModel,
       )
       if (isAtBlockingLimit) {
+        if (!isAutoCompactEnabled()) {
+          yield createAssistantAPIErrorMessage({
+            content: PROMPT_TOO_LONG_ERROR_MESSAGE,
+            error: 'invalid_request',
+          })
+          return { reason: 'blocking_limit' }
+        }
         // P2-2: the blocking limit is enforced again even when reactive
         // compact and autocompact are both on. Recovery gets exactly one
         // compaction attempt this turn; if it cannot shrink the history the
@@ -955,61 +964,6 @@ async function* queryLoop(
             error: 'invalid_request',
           })
           return { reason: 'blocking_limit' }
-        }
-      }
-    }
-
-    // Predictive autocompact: estimate if this turn's growth will push
-    // us past the context window. Uses effectiveContextWindow directly
-    // (without the autocompact buffer) to avoid double-reserving with
-    // getAutoCompactThreshold which already subtracts buffer.
-    if (!compactionResult && isAutoCompactEnabled()) {
-      const model = toolUseContext.options.mainLoopModel
-      const currentTokens =
-        contextTokenCountWithFallback(messagesForQuery, payloadTokenEstimate) -
-        snipTokensFreed
-      const estimatedGrowth = estimateMaxTurnGrowth(model)
-      const predictiveThreshold =
-        getEffectiveContextWindowSize(model) - estimatedGrowth
-      if (currentTokens > predictiveThreshold) {
-        const predictiveResult = await deps.autocompact(
-          messagesForQuery,
-          toolUseContext,
-          {
-            systemPrompt,
-            userContext,
-            systemContext,
-            toolUseContext,
-            forkContextMessages: messagesForQuery,
-          },
-          querySource,
-          tracking,
-          snipTokensFreed,
-          // 预测条件已用 E − estimatedGrowth 判定过，这里必须跳过
-          // autoCompactIfNeeded 内部的 E − buffer 二次闸门（2026-12-09 真机：
-          // 165k 上下文在 262k 窗口下因二次闸门从未提前压缩）。
-          { force: true },
-        )
-        if (predictiveResult.compactionResult) {
-          // Yield like the pre-send autocompact and reactive paths. Without
-          // this the boundary/summary never reach the transcript or the
-          // caller's history: the in-memory conversation stays at full
-          // pre-compact size and every LATER turn re-estimates it and
-          // starves (2026-12-08 T0.3 real-machine deadlock).
-          const commit = yield* commitCompaction({
-            compactionResult: predictiveResult.compactionResult,
-            toolUseContext,
-            tracking,
-            turnId: deps.uuid(),
-            consecutiveFailures: predictiveResult.consecutiveFailures,
-          })
-          messagesForQuery = commit.messages
-          toolUseContext = commit.toolUseContext
-          tracking = commit.tracking
-          snipTokensFreed = 0
-          blockingRecovery.recordAttempt()
-        } else {
-          blockingRecovery.recordFailure()
         }
       }
     }
@@ -1625,7 +1579,11 @@ async function* queryLoop(
         lastMessage?.type === 'assistant'
       ) {
         const starvedMessage = lastMessage as AssistantMessage
-        if (!budgetLimitedCompactAttempted && isAutoCompactEnabled()) {
+        if (
+          !budgetLimitedCompactAttempted &&
+          isAutoCompactEnabled() &&
+          !isCompactionQuery
+        ) {
           budgetLimitedCompactAttempted = true
           logEvent('tengu_output_budget_compact_retry', {
             apiError:
@@ -1647,6 +1605,7 @@ async function* queryLoop(
             querySource,
             tracking,
             snipTokensFreed,
+            { reason: 'budget-starved' },
           )
           if (budgetResult.compactionResult) {
             // Persist + surface the compaction the same way the reactive
@@ -1681,6 +1640,16 @@ async function* queryLoop(
               transition: { reason: 'budget_starvation_compact_retry' },
             }
             continue
+          }
+          if (budgetResult.consecutiveFailures !== undefined) {
+            tracking = {
+              ...(tracking ?? {
+                compacted: false,
+                turnId: '',
+                turnCounter: 0,
+              }),
+              consecutiveFailures: budgetResult.consecutiveFailures,
+            }
           }
         }
         // Compaction unavailable, already attempted, or failed: surface the

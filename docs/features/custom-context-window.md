@@ -56,10 +56,10 @@ disables the whole table.
 
 | Mechanism | Source |
 |---|---|
-| auto-compact threshold | `effective = window − min(maxOutput, 20k)`, minus 13k/30k/50k buffer |
-| warning / error thresholds | threshold − 20k |
-| blocking limit | effective − 3k |
-| predictive pre-turn compact | effective − estimated turn growth |
+| auto-compact threshold | unified `P(E)` from the compaction-point curve (classic `E − buffer` kept as AC reference) |
+| warning / error thresholds | trigger threshold − 20k |
+| blocking limit | effective − 3k (only surfaces when auto-compact is disabled) |
+| budget-starved auto recovery | at most once per user turn, controlled `reason: 'budget-starved'`, no `force` bypass |
 | `/context` panel + grid | `analyzeContext.ts` |
 | status line percentage | `calculateContextPercentages` |
 | cost tracker / ACP `usage_update` | `cost-tracker.ts` |
@@ -86,7 +86,8 @@ availableOutput = window − estimatedInput − safetyBuffer
 `settings-cap` (`maxContextTokens`) is a local lower bound only — it never
 widens the margin. The adaptive buffer does **not** change `E`, the auto-compact
 threshold, the blocking limit or the predictive compaction point; it only sizes
-`max_tokens` and decides when a turn is refused before dispatch.
+`max_tokens` and decides when a turn is refused before dispatch. It never
+changes `P` or `AC`.
 
 The starvation line is therefore no longer a fixed `W − 5120`: it falls out of
 `requestedOutput`, the minimum usable output floor and `safetyBuffer`. Both the
@@ -175,14 +176,11 @@ recovery) keys off it.
 ### Compaction after a starved turn
 
 A turn can be refused **before dispatch** when the estimate exceeds the window
-(`budget_starved`) or when the predictive pre-compact fires. Both paths used to
-swap `messagesForQuery` internally without emitting the compact boundary, so the
-boundary/summary never reached the transcript or the caller's in-memory history.
-Every later turn then re-estimated the full pre-compact context and starved
-forever — a deadlock that only shows up on real endpoints small enough to clamp
-the window. Both paths now `yield` the post-compact messages exactly like the
-pre-send autocompact and the reactive 413 path, through one shared
-`commitCompaction`.
+(`budget_starved`). Controlled budget recovery runs at most once per user turn
+(when auto-compact is enabled) with `reason: 'budget-starved'`; it skips the `P`
+and spacing checks but keeps user settings, query-source guards and the 3-failure
+breaker. Successful recovery commits through `commitCompaction`, so the compact
+boundary/summary always reach the transcript and caller history.
 
 ### Summary purity
 
@@ -194,57 +192,57 @@ ordinary summaries are untouched.
 
 ## Worked numbers
 
-All numbers below assume `min(maxOutput, 20000)` reserved for output, a 13000
-auto-compact buffer below `E = 400000`, and the piecewise-linear growth
-function — they change if the model's output ceiling or the slot cap changes.
+All numbers below assume `E = window − min(maxOutput, 20000)` and the unified
+compaction-point curve `P(E)` as the automatic compaction trigger. The classic
+AC reference `AC = E − buffer` is also listed, but automatic compaction checks
+`P` first and `P < AC` holds for every `E > 0`.
 
 ### 131072 model, default output 32k
 
 | Quantity | Value |
 |---|---|
 | effective window `E` | 131072 − 20000 = 111072 |
-| auto-compact threshold | 111072 − 13000 = 98072 (≈75 % of the window) |
-| warning / error | 78072 |
+| unified compaction point `P` | 77424 |
+| classic AC reference `AC` | 111072 − 13000 = 98072 |
+| warning / error (when auto-compact enabled) | 57424 |
 | blocking limit | 111072 − 3000 = 108072 |
-| growth `G(E)` | 15000 (E ≤ 200000) |
-| predictive compact `P` | 111072 − 20000 − 15000 = 76072 |
 
-### Single-turn growth function
+### Unified compaction point function
 
 ```text
-G(E) = 15000                                     E ≤ 200000
-       15000 + (E − 200000) × 45000 / 40000      200000 < E < 240000
-       60000 + (E − 240000) × 30000 / 160000     240000 ≤ E < 400000
-       90000                                     E ≥ 400000
+P(E) = 0.5E                                                E ≤ 60000
+       30000 + (E − 60000) × 130000 / 140000                60000 < E ≤ 200000
+       160000 + (E − 200000) × 0.5                          200000 < E ≤ 240000
+       180000 + (E − 240000) × 125000 / 160000              240000 < E ≤ 400000
+       E − 95000                                           E > 400000
 ```
 
-`estimateMaxTurnGrowth = min(maxOutput, 20000) + G(E)` and the predictive
-compaction point is `P = E − estimateMaxTurnGrowth`. The function is continuous:
-raising a declared window by one token moves `P` by at most 2 tokens, so an
-observed limit crossing 200k downwards no longer makes the growth estimate jump.
+`getCompactionTriggerThreshold` applies a single final `Math.floor` to `P`.
+All segment slopes are in `(0, 1]`: the continuous curve is strictly increasing
+and integer steps are non-decreasing by at most 1 token. Below `E = 52000` the
+classic AC buffer is proportional (`0.25E`, continuous with 13000 at `52000`)
+so small windows never get a negative `AC`; the main trigger is still `P`.
 
 ### 262144 model — slot cap off (default output 32k)
 
 | Quantity | Value |
 |---|---|
 | effective window `E` | 262144 − 20000 = 242144 |
-| growth `G(E)` | 60000 + 2144 × 30000 / 160000 = 60402 |
-| predictive point `P` | 242144 − 20000 − 60402 = 161742 |
-| auto-compact threshold | 242144 − 13000 = 229144 |
+| unified point `P` | 180000 + 2144 × 125000 / 160000 = 181675 |
+| classic AC reference `AC` | 242144 − 13000 = 229144 |
 
 ### 262144 model — slot cap on (`tengu_otk_slot_v1`, output 8k)
 
 | Quantity | Value |
 |---|---|
 | effective window `E` | 262144 − 8000 = 254144 |
-| growth `G(E)` | 60000 + 14144 × 30000 / 160000 = 62652 |
-| predictive point `P` | 254144 − 8000 − 62652 = 183492 |
-| auto-compact threshold | 254144 − 13000 = 241144 |
+| unified point `P` | 180000 + 14144 × 125000 / 160000 = 191050 |
+| classic AC reference `AC` | 254144 − 13000 = 241144 |
 
 The slot cap (`CAPPED_DEFAULT_MAX_TOKENS = 8000`, growthbook
 `tengu_otk_slot_v1`, default **off** for third-party providers) is applied
 before `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, so the env var still wins. It raises `E`
-and therefore raises both the predictive point and the auto-compact threshold —
+and therefore raises `P` on the E-axis (and changes the reference AC line) —
 which is why every published number has to state its slot-cap premise.
 
 ## Queue display and the metrics probe

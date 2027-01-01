@@ -44,6 +44,9 @@ export function* commitCompaction(params: {
   for (const message of postCompactMessages) {
     yield message
   }
+  const lastCompactPostTokens =
+    params.compactionResult.truePostCompactTokenCount ??
+    params.compactionResult.postCompactTokenCount
   return {
     messages: postCompactMessages,
     toolUseContext: {
@@ -55,6 +58,7 @@ export function* commitCompaction(params: {
       turnId: params.turnId,
       turnCounter: 0,
       consecutiveFailures: params.consecutiveFailures ?? 0,
+      ...(lastCompactPostTokens !== undefined ? { lastCompactPostTokens } : {}),
     },
     forkContextMessages: postCompactMessages,
   }

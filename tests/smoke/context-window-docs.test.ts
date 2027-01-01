@@ -1,20 +1,13 @@
 /**
  * P3-5：文档数值与实现一致性（无模型、无 vLLM）。
- *
- * 契约：
- * 1. 文档里 262144 的两组数值（slot cap 关 / 开）由共享纯函数与真实模型路径
- *    双向校验，文档中出现的每个数字都能被重新算出来。
- * 2. 文档不再保留固定 60K 分档与固定 1K 请求余量的旧表述。
- * 3. 文档中的 JSON 配置示例可解析，且 modelContextWindows 条目落在合法区间。
- * 4. 清除命令、长上下文 dispatch 预算、metricsProbe、slot cap 前提都有说明。
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import {
-  estimateMaxTurnGrowth,
-  estimateToolResultGrowth,
+  estimateCompactionPointFromBudget,
   getAutoCompactThreshold,
+  getCompactionTriggerThreshold,
   getEffectiveContextWindowSize,
 } from '../../src/services/compact/autoCompact'
 import { clearObservedContextLimits } from '../../src/utils/contextLimitOverride'
@@ -33,27 +26,20 @@ interface Row {
   label: string
   model: string
   window: number
-  /** `CLAUDE_CODE_MAX_OUTPUT_TOKENS` used to emulate the slot cap. */
   maxOutputEnv?: string
   effective: number
-  growth: number
-  predictive: number
-  threshold: number
+  point: number
+  acThreshold: number
 }
 
-/**
- * 两组前提：slot cap 关闭（默认输出 32k）与 slot cap 开启（输出 8k）。
- * 数值来自计划文档 §3.1 / P3-5，并由下面的纯函数与模型路径重新计算。
- */
 const ROWS: Row[] = [
   {
     label: 'slot cap off, output 32k',
     model: 'doc-262144-cap-off',
     window: 262_144,
     effective: 242_144,
-    growth: 60_402,
-    predictive: 161_742,
-    threshold: 229_144,
+    point: 181_675,
+    acThreshold: 229_144,
   },
   {
     label: 'slot cap on, output 8k',
@@ -61,9 +47,8 @@ const ROWS: Row[] = [
     window: 262_144,
     maxOutputEnv: '8000',
     effective: 254_144,
-    growth: 62_652,
-    predictive: 183_492,
-    threshold: 241_144,
+    point: 191_050,
+    acThreshold: 241_144,
   },
 ]
 
@@ -89,13 +74,8 @@ afterEach(() => {
 
 describe('P3-5: documented 262144 numbers', () => {
   for (const row of ROWS) {
-    test(`${row.label}: pure functions reproduce the documented values`, () => {
-      const maxOutput = Number(row.maxOutputEnv ?? 32_000)
-      const reserved = Math.min(maxOutput, 20_000)
-      const effective = row.window - reserved
-      expect(effective).toBe(row.effective)
-      expect(estimateToolResultGrowth(effective)).toBe(row.growth)
-      expect(effective - reserved - row.growth).toBe(row.predictive)
+    test(`${row.label}: pure function reproduces the documented values`, () => {
+      expect(estimateCompactionPointFromBudget(row.effective)).toBe(row.point)
     })
 
     test(`${row.label}: model path reproduces the documented values`, () => {
@@ -103,46 +83,35 @@ describe('P3-5: documented 262144 numbers', () => {
         process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = row.maxOutputEnv
       }
       declareWindow(row.model, row.window)
-
-      const effective = getEffectiveContextWindowSize(row.model)
-      expect(effective).toBe(row.effective)
-      expect(estimateToolResultGrowth(effective)).toBe(row.growth)
-      expect(effective - estimateMaxTurnGrowth(row.model)).toBe(row.predictive)
-      expect(getAutoCompactThreshold(row.model)).toBe(row.threshold)
+      expect(getEffectiveContextWindowSize(row.model)).toBe(row.effective)
+      expect(getCompactionTriggerThreshold(row.model)).toBe(row.point)
+      expect(getAutoCompactThreshold(row.model)).toBe(row.acThreshold)
     })
 
     test(`${row.label}: every documented number appears in the doc`, () => {
-      for (const value of [
-        row.effective,
-        row.growth,
-        row.predictive,
-        row.threshold,
-      ]) {
+      for (const value of [row.effective, row.point, row.acThreshold]) {
         expect(DOC).toContain(String(value))
       }
     })
   }
 
-  test('the 131072 worked example still matches the formulas', () => {
+  test('the 131072 worked example matches the unified curve and UI state', () => {
     declareWindow('doc-131072', 131_072)
-    const effective = getEffectiveContextWindowSize('doc-131072')
-    expect(effective).toBe(111_072)
+    expect(getEffectiveContextWindowSize('doc-131072')).toBe(111_072)
+    expect(getCompactionTriggerThreshold('doc-131072')).toBe(77_424)
     expect(getAutoCompactThreshold('doc-131072')).toBe(98_072)
-    expect(effective - 3_000).toBe(108_072)
-    expect(estimateToolResultGrowth(effective)).toBe(15_000)
-    expect(effective - estimateMaxTurnGrowth('doc-131072')).toBe(76_072)
-    for (const value of [111_072, 98_072, 108_072, 15_000, 76_072]) {
+    for (const value of [111072, 77424, 98072, 108072, 57424]) {
       expect(DOC).toContain(String(value))
     }
   })
 
-  test('growth anchors quoted in the doc match the implementation', () => {
-    expect(estimateToolResultGrowth(200_000)).toBe(15_000)
-    expect(estimateToolResultGrowth(240_000)).toBe(60_000)
-    expect(estimateToolResultGrowth(400_000)).toBe(90_000)
-    expect(DOC).toContain('E ≤ 200000')
-    expect(DOC).toContain('240000 ≤ E < 400000')
-    expect(DOC).toContain('E ≥ 400000')
+  test('curve anchors quoted in the doc match the implementation', () => {
+    expect(estimateCompactionPointFromBudget(200_000)).toBe(160_000)
+    expect(estimateCompactionPointFromBudget(240_000)).toBe(180_000)
+    expect(estimateCompactionPointFromBudget(400_000)).toBe(305_000)
+    expect(DOC).toContain('P(E) = 0.5E')
+    expect(DOC).toContain('60000 < E ≤ 200000')
+    expect(DOC).toContain('200000 < E ≤ 240000')
   })
 })
 

@@ -15,10 +15,7 @@ import { hasExactErrorMessage } from '../../utils/errors.js'
 import type { CacheSafeParams } from '../../utils/forkedAgent.js'
 import { logError } from '../../utils/log.js'
 import { getUpstreamModelName } from '../../utils/model/upstreamModel.js'
-import {
-  tokenCountWithEstimation,
-  contextTokenCountWithFallback,
-} from '../../utils/tokens.js'
+import { contextTokenCountWithFallback } from '../../utils/tokens.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../analytics/growthbook.js'
 import { getMaxOutputTokensForModel } from '../api/claude.js'
 import { notifyCompaction } from '../api/promptCacheBreakDetection.js'
@@ -64,6 +61,9 @@ export type AutoCompactTrackingState = {
   // Used as a circuit breaker to stop retrying when the context is
   // irrecoverably over the limit (e.g., prompt_too_long).
   consecutiveFailures?: number
+  // Post-compaction token count of the last successful compaction. Used to
+  // avoid recompacting again before the context has grown by a meaningful amount.
+  lastCompactPostTokens?: number
 }
 
 export const AUTOCOMPACT_BUFFER_TOKENS = 13_000
@@ -71,84 +71,82 @@ export const WARNING_THRESHOLD_BUFFER_TOKENS = 20_000
 export const ERROR_THRESHOLD_BUFFER_TOKENS = 20_000
 export const MANUAL_COMPACT_BUFFER_TOKENS = 3_000
 
-// Conservative estimate for tool result growth per turn.
-// Typical tool results (file reads, grep, bash) average ~5-10K tokens;
-// occasional large reads can spike to 20K+.
-// Window-aware: on a 260K-class window a single turn can legitimately carry
-// far more tool payload (large reads/grep sweeps) than on a 128K one; a flat
-// 15K underestimates growth and lets the predictive check fire too late
-// (2026-12-07 real-machine run ate a server 400 this way).
-//
-// The tier table used to be a step function (15k / 60k / 90k), which put a
-// cliff at E = 200k: raising a declared window by ONE token (219999 → 220000)
-// moved the predictive compaction point down by ~45k tokens, and an observed
-// limit that crossed 200k downwards made growth jump the other way. The tiers
-// are now piecewise-linear between the same anchors, so the predictive point
-// moves by well under 1 token per token of window.
-//
-//   G(E) = 15000                                    E ≤ 200000
-//          15000 + (E − 200000) × 25000 / 40000      200000 < E < 240000
-//          40000 + (E − 240000) × 50000 / 160000     240000 ≤ E < 400000
-//          90000                                    E ≥ 400000
-//
-// Anchors: 15k at E ≤ 200k, 40k at E = 240k, and 90k at E ≥ 400k.
-// Both interpolation slopes are below 1, so P = E − reserve − G(E) is
-// monotonically non-decreasing for a fixed output reserve.
-const GROWTH_BASE_TOKENS = 15_000
-const GROWTH_MID_TOKENS = 40_000
-const GROWTH_MAX_TOKENS = 90_000
-const GROWTH_BASE_ANCHOR = 200_000
-const GROWTH_MID_ANCHOR = 240_000
-const GROWTH_MAX_ANCHOR = 400_000
-
-export function estimateToolResultGrowth(effectiveWindow: number): number {
-  if (!Number.isFinite(effectiveWindow)) return GROWTH_BASE_TOKENS
-  if (effectiveWindow <= GROWTH_BASE_ANCHOR) return GROWTH_BASE_TOKENS
-  if (effectiveWindow < GROWTH_MID_ANCHOR) {
-    return Math.floor(
-      GROWTH_BASE_TOKENS +
-        ((effectiveWindow - GROWTH_BASE_ANCHOR) *
-          (GROWTH_MID_TOKENS - GROWTH_BASE_TOKENS)) /
-          (GROWTH_MID_ANCHOR - GROWTH_BASE_ANCHOR),
-    )
-  }
-  if (effectiveWindow < GROWTH_MAX_ANCHOR) {
-    return Math.floor(
-      GROWTH_MID_TOKENS +
-        ((effectiveWindow - GROWTH_MID_ANCHOR) *
-          (GROWTH_MAX_TOKENS - GROWTH_MID_TOKENS)) /
-          (GROWTH_MAX_ANCHOR - GROWTH_MID_ANCHOR),
-    )
-  }
-  return GROWTH_MAX_TOKENS
+/**
+ * Continuous compaction-point curve, anchored directly on the point P(E)
+ * (instead of interpolating a growth reserve and subtracting it):
+ *
+ *   E ≤ 60K       : P = 0.5E                              (slope 0.5)
+ *   60K–200K      : 30K → 160K                             (slope 13/14)
+ *   200K–240K     : 160K → 180K                            (slope 0.5)
+ *   240K–400K     : 180K → 305K                            (slope 25/32)
+ *   E > 400K      : P = E − 95K                            (slope 1)
+ *
+ * Every segment slope is in (0, 1], so floor(P) never decreases and never
+ * moves by more than one token per one-token increase of E. `p` is kept
+ * fractional until the single final Math.floor.
+ */
+export function estimateCompactionPointFromBudget(
+  effectiveBudget: number,
+): number {
+  if (!Number.isFinite(effectiveBudget)) return 0
+  return Math.floor(estimateCompactionPointContinuous(effectiveBudget))
 }
 
-export function getToolResultGrowthEstimate(model: string): number {
-  return estimateToolResultGrowth(getEffectiveContextWindowSize(model))
+export function estimateCompactionPointContinuous(
+  effectiveBudget: number,
+): number {
+  const E = effectiveBudget
+  if (E <= 60_000) return 0.5 * E
+  if (E <= 200_000) return 30_000 + ((E - 60_000) * 130_000) / 140_000
+  if (E <= 240_000) return 160_000 + (E - 200_000) * 0.5
+  if (E <= 400_000) return 180_000 + ((E - 240_000) * 125_000) / 160_000
+  return E - 95_000
+}
+
+export function getCompactionTriggerThreshold(model: string): number {
+  const resolvedModel = getUpstreamModelName(model)
+  const effective = getEffectiveContextWindowSize(resolvedModel)
+  const point = estimateCompactionPointFromBudget(effective)
+
+  const envPercent = process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE
+  if (envPercent) {
+    const parsed = parseFloat(envPercent)
+    if (!isNaN(parsed) && parsed > 0 && parsed <= 100) {
+      const percentageThreshold = Math.floor(effective * (parsed / 100))
+      return Math.min(percentageThreshold, point)
+    }
+  }
+  return point
 }
 
 /**
- * Context-aware autocompact buffer. Larger context windows need more
- * headroom because a single turn can produce proportionally more tokens
- * (longer model outputs + larger tool results).
+ * Estimate the total single-turn reserve implied by the compaction point.
  */
-export function getAutocompactBufferTokens(model: string): number {
-  const effectiveWindow = getEffectiveContextWindowSize(model)
+export function estimateMaxTurnGrowth(model: string): number {
+  const resolvedModel = getUpstreamModelName(model)
+  return (
+    getEffectiveContextWindowSize(resolvedModel) -
+    getCompactionTriggerThreshold(resolvedModel)
+  )
+}
+
+function getAutocompactBufferFromBudget(effectiveWindow: number): number {
+  if (effectiveWindow <= 0) return 0
+  if (effectiveWindow < 52_000) return 0.25 * effectiveWindow
   if (effectiveWindow >= 800_000) return 50_000
   if (effectiveWindow >= 400_000) return 30_000
   return AUTOCOMPACT_BUFFER_TOKENS
 }
 
 /**
- * Estimate the maximum token growth a single turn can produce.
- * Used for predictive autocompact checks before the API call.
+ * Context-aware autocompact buffer. Below E=52K the buffer is proportional
+ * so small windows never produce a negative auto-compact threshold; at E=52K
+ * it meets the 13K tier continuously. Larger windows keep their existing tiers.
  */
-export function estimateMaxTurnGrowth(model: string): number {
-  const maxOutput = Math.min(
-    getMaxOutputTokensForModel(model),
-    MAX_OUTPUT_TOKENS_FOR_SUMMARY,
+export function getAutocompactBufferTokens(model: string): number {
+  return getAutocompactBufferFromBudget(
+    getEffectiveContextWindowSize(getUpstreamModelName(model)),
   )
-  return maxOutput + getToolResultGrowthEstimate(model)
 }
 
 // Stop trying autocompact after this many consecutive failures.
@@ -157,7 +155,9 @@ export function estimateMaxTurnGrowth(model: string): number {
 const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3
 
 export function getAutoCompactThreshold(model: string): number {
-  const effectiveContextWindow = getEffectiveContextWindowSize(model)
+  const effectiveContextWindow = getEffectiveContextWindowSize(
+    getUpstreamModelName(model),
+  )
 
   const autocompactThreshold =
     effectiveContextWindow - getAutocompactBufferTokens(model)
@@ -187,15 +187,17 @@ export function calculateTokenWarningState(
   isAboveAutoCompactThreshold: boolean
   isAtBlockingLimit: boolean
 } {
-  const autoCompactThreshold = getAutoCompactThreshold(model)
+  const resolvedModel = getUpstreamModelName(model)
+  const autoCompactThreshold = getCompactionTriggerThreshold(resolvedModel)
+  const effectiveWindow = getEffectiveContextWindowSize(resolvedModel)
   const threshold = isAutoCompactEnabled()
     ? autoCompactThreshold
-    : getEffectiveContextWindowSize(model)
+    : effectiveWindow
 
-  const percentLeft = Math.max(
-    0,
-    Math.round(((threshold - tokenUsage) / threshold) * 100),
-  )
+  const percentLeft =
+    threshold > 0
+      ? Math.max(0, Math.round(((threshold - tokenUsage) / threshold) * 100))
+      : 0
 
   const warningThreshold = threshold - WARNING_THRESHOLD_BUFFER_TOKENS
   const errorThreshold = threshold - ERROR_THRESHOLD_BUFFER_TOKENS
@@ -204,9 +206,11 @@ export function calculateTokenWarningState(
   const isAboveErrorThreshold = tokenUsage >= errorThreshold
 
   const isAboveAutoCompactThreshold =
-    isAutoCompactEnabled() && tokenUsage >= autoCompactThreshold
+    isAutoCompactEnabled() &&
+    autoCompactThreshold > 0 &&
+    tokenUsage >= autoCompactThreshold
 
-  const actualContextWindow = getEffectiveContextWindowSize(model)
+  const actualContextWindow = effectiveWindow
   const defaultBlockingLimit =
     actualContextWindow - MANUAL_COMPACT_BUFFER_TOKENS
 
@@ -244,6 +248,43 @@ export function isAutoCompactEnabled(): boolean {
   return userConfig.autoCompactEnabled
 }
 
+export async function isAutoCompactSuppressed(
+  querySource?: QuerySource,
+): Promise<boolean> {
+  if (querySource === 'session_memory' || querySource === 'compact') {
+    return true
+  }
+  if (feature('CONTEXT_COLLAPSE') && querySource === 'marble_origami') {
+    return true
+  }
+  if (!isAutoCompactEnabled()) return true
+
+  if (feature('REACTIVE_COMPACT')) {
+    if (getFeatureValue_CACHED_MAY_BE_STALE('tengu_cobalt_raccoon', false)) {
+      return true
+    }
+  }
+
+  if (feature('CONTEXT_COLLAPSE')) {
+    /* eslint-disable @typescript-eslint/no-require-imports */
+    const { isContextCollapseEnabled } =
+      require('../contextCollapse/index.js') as typeof import('../contextCollapse/index.js')
+    /* eslint-enable @typescript-eslint/no-require-imports */
+    if (isContextCollapseEnabled()) return true
+  }
+  return false
+}
+
+function passesRecompactionSpacing(
+  tokenCount: number,
+  effectiveWindow: number,
+  tracking?: AutoCompactTrackingState,
+): boolean {
+  if (tracking?.lastCompactPostTokens === undefined) return true
+  const spacing = Math.max(15_000, 0.15 * Math.max(0, effectiveWindow))
+  return tokenCount >= tracking.lastCompactPostTokens + spacing
+}
+
 export async function shouldAutoCompact(
   messages: Message[],
   model: string,
@@ -256,77 +297,19 @@ export async function shouldAutoCompact(
   // a usable server usage.
   payloadEstimate?: number,
 ): Promise<boolean> {
-  // Recursion guards. session_memory and compact are forked agents that
-  // would deadlock.
-  if (querySource === 'session_memory' || querySource === 'compact') {
-    return false
-  }
-  // marble_origami is the ctx-agent — if ITS context blows up and
-  // autocompact fires, runPostCompactCleanup calls resetContextCollapse()
-  // which destroys the MAIN thread's committed log (module-level state
-  // shared across forks). Inside feature() so the string DCEs from
-  // external builds (it's in excluded-strings.txt).
-  if (feature('CONTEXT_COLLAPSE')) {
-    if (querySource === 'marble_origami') {
-      return false
-    }
-  }
+  if (await isAutoCompactSuppressed(querySource)) return false
 
-  if (!isAutoCompactEnabled()) {
-    return false
-  }
-
-  // Reactive-only mode: suppress proactive autocompact, let reactive compact
-  // catch the API's prompt-too-long. feature() wrapper keeps the flag string
-  // out of external builds (REACTIVE_COMPACT is ant-only).
-  // Note: returning false here also means autoCompactIfNeeded never reaches
-  // trySessionMemoryCompaction in the query loop — the /compact call site
-  // still tries session memory first. Revisit if reactive-only graduates.
-  if (feature('REACTIVE_COMPACT')) {
-    if (getFeatureValue_CACHED_MAY_BE_STALE('tengu_cobalt_raccoon', false)) {
-      return false
-    }
-  }
-
-  // Context-collapse mode: same suppression. Collapse IS the context
-  // management system when it's on — the 90% commit / 95% blocking-spawn
-  // flow owns the headroom problem. Autocompact firing at effective-13k
-  // (~93% of effective) sits right between collapse's commit-start (90%)
-  // and blocking (95%), so it would race collapse and usually win, nuking
-  // granular context that collapse was about to save. Gating here rather
-  // than in isAutoCompactEnabled() keeps reactiveCompact alive as the 413
-  // fallback (it consults isAutoCompactEnabled directly) and leaves
-  // sessionMemory + manual /compact working.
-  //
-  // Consult isContextCollapseEnabled (not the raw gate) so the
-  // CLAUDE_CONTEXT_COLLAPSE env override is honored here too. require()
-  // inside the block breaks the init-time cycle (this file exports
-  // getEffectiveContextWindowSize which collapse's index imports).
-  if (feature('CONTEXT_COLLAPSE')) {
-    /* eslint-disable @typescript-eslint/no-require-imports */
-    const { isContextCollapseEnabled } =
-      require('../contextCollapse/index.js') as typeof import('../contextCollapse/index.js')
-    /* eslint-enable @typescript-eslint/no-require-imports */
-    if (isContextCollapseEnabled()) {
-      return false
-    }
-  }
-
+  const resolvedModel = getUpstreamModelName(model)
   const tokenCount =
     contextTokenCountWithFallback(messages, payloadEstimate) - snipTokensFreed
-  const threshold = getAutoCompactThreshold(model)
-  const effectiveWindow = getEffectiveContextWindowSize(model)
+  const threshold = getCompactionTriggerThreshold(resolvedModel)
+  const effectiveWindow = getEffectiveContextWindowSize(resolvedModel)
 
   logForDebugging(
     `autocompact: tokens=${tokenCount} threshold=${threshold} effectiveWindow=${effectiveWindow}${snipTokensFreed > 0 ? ` snipFreed=${snipTokensFreed}` : ''}`,
   )
 
-  const { isAboveAutoCompactThreshold } = calculateTokenWarningState(
-    tokenCount,
-    model,
-  )
-
-  return isAboveAutoCompactThreshold
+  return threshold > 0 && tokenCount >= threshold
 }
 
 export async function autoCompactIfNeeded(
@@ -338,25 +321,18 @@ export async function autoCompactIfNeeded(
   snipTokensFreed?: number,
   options?: {
     /**
-     * Predictive callers already compared `currentTokens + estimatedGrowth`
-     * against the effective window; re-checking the plain autocompact
-     * threshold here (E − buffer) silently disables the early trigger
-     * (2026-12-09 真机：165k 上下文在 262k 窗口下不压缩).
+     * The pre-dispatch budget gate already proved the payload cannot fit an
+     * answer. Recovery skips the P threshold and spacing guard, but keeps
+     * user settings, query-source guards and the circuit breaker.
      */
-    force?: boolean
+    reason?: 'budget-starved'
   },
 ): Promise<{
   wasCompacted: boolean
   compactionResult?: CompactionResult
   consecutiveFailures?: number
 }> {
-  if (isEnvTruthy(process.env.DISABLE_COMPACT)) {
-    return { wasCompacted: false }
-  }
-
   // Circuit breaker: stop retrying after N consecutive failures.
-  // Without this, sessions where context is irrecoverably over the limit
-  // hammer the API with doomed compaction attempts on every turn.
   if (
     tracking?.consecutiveFailures !== undefined &&
     tracking.consecutiveFailures >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
@@ -365,24 +341,31 @@ export async function autoCompactIfNeeded(
   }
 
   // Thresholds must be resolved against the model the request is budgeted
-  // against: on the OpenAI channel the session alias (e.g. claude-sonnet-4-6)
-  // is mapped to an upstream model, and learned windows are stored under that
-  // upstream key. Using the alias here made the budget_starved recovery a
-  // no-op (context.ts falls back to the 200k default, threshold never fires).
+  // against (OpenAI aliases map to the upstream key).
   const model = getUpstreamModelName(toolUseContext.options.mainLoopModel)
-  const shouldCompact = options?.force
-    ? querySource !== 'compact' && querySource !== 'session_memory'
-    : await shouldAutoCompact(
+  const payloadEstimate = estimateTokensFromPayload({
+    system: cacheSafeParams?.systemPrompt,
+    messages,
+    tools: toolUseContext.options.tools,
+  })
+  const tokenCount =
+    contextTokenCountWithFallback(messages, payloadEstimate) -
+    (snipTokensFreed ?? 0)
+  const effectiveWindow = getEffectiveContextWindowSize(model)
+
+  let shouldCompact: boolean
+  if (options?.reason === 'budget-starved') {
+    shouldCompact = !(await isAutoCompactSuppressed(querySource))
+  } else {
+    shouldCompact =
+      (await shouldAutoCompact(
         messages,
         model,
         querySource,
         snipTokensFreed,
-        estimateTokensFromPayload({
-          system: cacheSafeParams?.systemPrompt,
-          messages,
-          tools: toolUseContext.options.tools,
-        }),
-      )
+        payloadEstimate,
+      )) && passesRecompactionSpacing(tokenCount, effectiveWindow, tracking)
+  }
 
   if (!shouldCompact) {
     return { wasCompacted: false }
@@ -392,7 +375,7 @@ export async function autoCompactIfNeeded(
     isRecompactionInChain: tracking?.compacted === true,
     turnsSincePreviousCompact: tracking?.turnCounter ?? -1,
     previousCompactTurnId: tracking?.turnId,
-    autoCompactThreshold: getAutoCompactThreshold(model),
+    autoCompactThreshold: getCompactionTriggerThreshold(model),
     querySource,
   }
 
